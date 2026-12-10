@@ -1,28 +1,33 @@
-# stillpost/client
+# Stillpost Rust Client Library
 
-Shared client library and first clients for the **Private Asynchronous
-Messaging Protocol** (PAMP).
+The Rust client library for Stillpost: a complete PAMP client as a
+library, and the first non-GUI reference client for the Private
+Asynchronous Messaging Protocol (PAMP).
 
 PAMP is a clean break from the Stillpost Protocol 1.x line and cannot
-interoperate with it. The protocol specification lives in
-[`stillpost/pamp-spec`](https://github.com/stillpost/pamp-spec).
+interoperate with it. The protocol implementation is the
+[`pamp`](https://crates.io/crates/pamp) crate; the specification is in
+[`stillpost/protocol`](https://github.com/stillpost/protocol).
+
+## What it is
+
+`stillpost-client` is a client, not only a helper library. It carries
+the client runtime a GUI or a terminal front end needs: identity and
+device state, sessions, storage, sync, relay transport, calls, and QR
+codes. A front end adds only its own platform pieces, such as Android
+push notifications or a macOS menu bar.
+
+The crate is PAMP-only. It does not implement SPT/1 or SPT/1.1.
 
 ## Layout
 
 ```
-crates/pamp/            no-I/O, no-async protocol core (types, key schedule, ratchet)
-crates/pamp-client/      client library (storage, sync, device management)
-tui/                    terminal client (ratatui)
+src/client.rs   client runtime: identity, sessions, storage, relay
+src/call.rs     call engine (WebRTC, Opus, SFrame)
+src/sframe.rs   SFrame media encryption
+src/qr.rs       mark-stamped QR renderer
+src/ffi.rs      C ABI for native front ends
 ```
-
-The protocol crate is the part that can be tested against the test
-vectors without a runtime. It MUST NOT gain I/O or async.
-
-## Status
-
-Early. The key schedule is implemented and matches the vectors in
-`pamp-spec/testvectors/`. Everything else is a skeleton. No
-implementation milestone is complete yet.
 
 ## Build
 

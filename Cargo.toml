@@ -1,18 +1,33 @@
-[workspace]
-resolver = "2"
-members = ["crates/pamp", "crates/pamp-client", "tui"]
-
-[workspace.package]
+[package]
+name = "stillpost-client"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
+description = "The Rust client library for Stillpost: a complete PAMP client as a library, and the first non-GUI reference client for PAMP."
 repository = "https://github.com/stillpost/client"
+readme = "README.md"
+keywords = ["stillpost", "pamp", "messaging", "sframe"]
+categories = ["cryptography"]
 
-[workspace.dependencies]
-pamp = { path = "crates/pamp" }
-pamp-client = { path = "crates/pamp-client" }
-hkdf = "0.13"
-sha2 = "0.11"
-getrandom = "0.3"
-ratatui = "0.29"
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+pamp = "0.1.0"
+aes-gcm = "0.10"
+sha2 = "0.10"
+hkdf = "0.12"
+rand = "0.8"
+qrcode = "0.14"
+png = "0.17"
+webrtc = "0.13"
+opus = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+
+[dev-dependencies]
+hex = "0.4"
+tempfile = "3"
