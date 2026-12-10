@@ -13,9 +13,7 @@ use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-use pamp::{
-    AccountId, DepositRequest, Envelope, FetchRequest, KeySchedule, key_schedule,
-};
+use pamp::{AccountId, DepositRequest, Envelope, FetchRequest, KeySchedule, key_schedule};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -76,7 +74,11 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn new(relay: impl Into<String>, storage: impl Into<PathBuf>, device_name: impl Into<String>) -> Self {
+    pub fn new(
+        relay: impl Into<String>,
+        storage: impl Into<PathBuf>,
+        device_name: impl Into<String>,
+    ) -> Self {
         Config {
             relay: relay.into(),
             storage: storage.into(),
@@ -99,12 +101,14 @@ pub struct Identity {
 impl Identity {
     pub fn account_bytes(&self) -> Result<AccountId> {
         let v = hex_decode(&self.account_id)?;
-        v.try_into().map_err(|_| Error::Crypto("account id size".into()))
+        v.try_into()
+            .map_err(|_| Error::Crypto("account id size".into()))
     }
 
     pub fn device_bytes(&self) -> Result<[u8; 16]> {
         let v = hex_decode(&self.device_id)?;
-        v.try_into().map_err(|_| Error::Crypto("device id size".into()))
+        v.try_into()
+            .map_err(|_| Error::Crypto("device id size".into()))
     }
 }
 
@@ -227,7 +231,11 @@ impl Client {
         let me = self.identity.account_bytes()?;
         // Both sides must derive the same key schedule, so order the
         // accounts canonically.
-        let (a, b) = if me <= *peer { (me, *peer) } else { (*peer, me) };
+        let (a, b) = if me <= *peer {
+            (me, *peer)
+        } else {
+            (*peer, me)
+        };
         let keys = key_schedule(&a, &b, ss_intro, ss_psk);
         let key = hex_encode(peer);
         self.sessions.insert(key.clone(), Session::new(peer, &keys));
@@ -407,7 +415,8 @@ mod tests {
 
     #[test]
     fn seal_and_open() {
-        let base = std::env::temp_dir().join(format!("stillpost-client-test-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("stillpost-client-test-{}", std::process::id()));
         let cfg_a = Config::new("http://127.0.0.1", base.join("a"), "a");
         let cfg_b = Config::new("http://127.0.0.1", base.join("b"), "b");
         let mut a = Client::create(cfg_a).unwrap();

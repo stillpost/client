@@ -4,7 +4,7 @@
 //! partial image.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 use std::panic::catch_unwind;
 use std::ptr;
 use std::sync::atomic::Ordering;
@@ -18,7 +18,10 @@ pub struct SptcBuf {
 
 fn pack(bytes: Vec<u8>) -> *mut SptcBuf {
     let mut v = bytes.into_boxed_slice().into_vec();
-    let buf = Box::new(SptcBuf { data: v.as_mut_ptr(), len: v.len() });
+    let buf = Box::new(SptcBuf {
+        data: v.as_mut_ptr(),
+        len: v.len(),
+    });
     let out = Box::leak(buf) as *mut SptcBuf;
     std::mem::forget(v);
     out
@@ -38,7 +41,13 @@ fn guarded<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
 /// `payload` must point to a valid NUL-terminated UTF-8 string, or be null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sptc_qr_svg(payload: *const c_char) -> *mut SptcBuf {
-    let Some(payload) = guarded(|| unsafe { CStr::from_ptr(payload) }.to_str().ok().map(str::to_string)).flatten() else {
+    let Some(payload) = guarded(|| {
+        unsafe { CStr::from_ptr(payload) }
+            .to_str()
+            .ok()
+            .map(str::to_string)
+    })
+    .flatten() else {
         return ptr::null_mut();
     };
     guarded(|| match crate::qr::svg(&payload) {
@@ -56,7 +65,13 @@ pub unsafe extern "C" fn sptc_qr_svg(payload: *const c_char) -> *mut SptcBuf {
 /// `payload` must point to a valid NUL-terminated UTF-8 string, or be null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sptc_qr_png(payload: *const c_char, size: u32) -> *mut SptcBuf {
-    let Some(payload) = guarded(|| unsafe { CStr::from_ptr(payload) }.to_str().ok().map(str::to_string)).flatten() else {
+    let Some(payload) = guarded(|| {
+        unsafe { CStr::from_ptr(payload) }
+            .to_str()
+            .ok()
+            .map(str::to_string)
+    })
+    .flatten() else {
         return ptr::null_mut();
     };
     guarded(|| match crate::qr::png(&payload, size) {
@@ -77,7 +92,13 @@ pub unsafe extern "C" fn sptc_qr_png(payload: *const c_char, size: u32) -> *mut 
 /// `ice` must point to a valid NUL-terminated UTF-8 string, or be null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sptc_call_create(ice: *const c_char) -> u64 {
-    let Some(ice) = guarded(|| unsafe { CStr::from_ptr(ice) }.to_str().ok().map(str::to_string)).flatten() else {
+    let Some(ice) = guarded(|| {
+        unsafe { CStr::from_ptr(ice) }
+            .to_str()
+            .ok()
+            .map(str::to_string)
+    })
+    .flatten() else {
         return 0;
     };
     guarded(|| match crate::call::CallEngine::new(&ice) {
@@ -111,7 +132,13 @@ pub unsafe extern "C" fn sptc_call_offer(handle: u64) -> *mut SptcBuf {
 /// `handle` must be live; `remote_sdp` must point to a valid NUL-terminated UTF-8 string, or be null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sptc_call_answer(handle: u64, remote_sdp: *const c_char) -> *mut SptcBuf {
-    let Some(sdp) = guarded(|| unsafe { CStr::from_ptr(remote_sdp) }.to_str().ok().map(str::to_string)).flatten() else {
+    let Some(sdp) = guarded(|| {
+        unsafe { CStr::from_ptr(remote_sdp) }
+            .to_str()
+            .ok()
+            .map(str::to_string)
+    })
+    .flatten() else {
         return std::ptr::null_mut();
     };
     guarded(|| with_call(handle, |e| e.answer(&sdp).map(|s| pack(s.into_bytes()))))
@@ -126,11 +153,19 @@ pub unsafe extern "C" fn sptc_call_answer(handle: u64, remote_sdp: *const c_char
 /// `handle` must be live; `remote_sdp` must point to a valid NUL-terminated UTF-8 string, or be null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sptc_call_set_answer(handle: u64, remote_sdp: *const c_char) -> i32 {
-    let Some(sdp) = guarded(|| unsafe { CStr::from_ptr(remote_sdp) }.to_str().ok().map(str::to_string)).flatten() else {
+    let Some(sdp) = guarded(|| {
+        unsafe { CStr::from_ptr(remote_sdp) }
+            .to_str()
+            .ok()
+            .map(str::to_string)
+    })
+    .flatten() else {
         return -1;
     };
-    let ok = guarded(|| with_call(handle, |e| e.set_answer(&sdp).map(|_| std::ptr::null_mut())).is_some())
-        .unwrap_or(false);
+    let ok = guarded(|| {
+        with_call(handle, |e| e.set_answer(&sdp).map(|_| std::ptr::null_mut())).is_some()
+    })
+    .unwrap_or(false);
     if ok { 0 } else { -1 }
 }
 
@@ -141,8 +176,19 @@ pub unsafe extern "C" fn sptc_call_set_answer(handle: u64, remote_sdp: *const c_
 ///
 /// `handle` must be live; `secret_hex` must point to a valid NUL-terminated UTF-8 string, or be null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sptc_call_set_keys(handle: u64, my_kid: u64, peer_kid: u64, secret_hex: *const c_char) -> i32 {
-    let Some(hex) = guarded(|| unsafe { CStr::from_ptr(secret_hex) }.to_str().ok().map(str::to_string)).flatten() else {
+pub unsafe extern "C" fn sptc_call_set_keys(
+    handle: u64,
+    my_kid: u64,
+    peer_kid: u64,
+    secret_hex: *const c_char,
+) -> i32 {
+    let Some(hex) = guarded(|| {
+        unsafe { CStr::from_ptr(secret_hex) }
+            .to_str()
+            .ok()
+            .map(str::to_string)
+    })
+    .flatten() else {
         return -1;
     };
     let ok = guarded(|| {
@@ -157,7 +203,11 @@ pub unsafe extern "C" fn sptc_call_set_keys(handle: u64, my_kid: u64, peer_kid: 
                 Err(_) => return false,
             }
         }
-        with_call(handle, |e| e.set_keys(my_kid, peer_kid, &secret).map(|_| std::ptr::null_mut())).is_some()
+        with_call(handle, |e| {
+            e.set_keys(my_kid, peer_kid, &secret)
+                .map(|_| std::ptr::null_mut())
+        })
+        .is_some()
     })
     .unwrap_or(false);
     if ok { 0 } else { -1 }
@@ -175,7 +225,11 @@ pub unsafe extern "C" fn sptc_call_push_mic(handle: u64, pcm: *const i16, sample
     }
     let ok = guarded(|| {
         let slice = unsafe { std::slice::from_raw_parts(pcm, samples) };
-        with_call(handle, |e| { e.push_mic(slice); Ok(std::ptr::null_mut()) }).is_some()
+        with_call(handle, |e| {
+            e.push_mic(slice);
+            Ok(std::ptr::null_mut())
+        })
+        .is_some()
     })
     .unwrap_or(false);
     if ok { 0 } else { -1 }
@@ -187,13 +241,20 @@ pub unsafe extern "C" fn sptc_call_push_mic(handle: u64, pcm: *const i16, sample
 ///
 /// `out` must be writable for `max_samples` Int16 values.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sptc_call_pull_speaker(handle: u64, out: *mut i16, max_samples: usize) -> isize {
+pub unsafe extern "C" fn sptc_call_pull_speaker(
+    handle: u64,
+    out: *mut i16,
+    max_samples: usize,
+) -> isize {
     if out.is_null() {
         return -1;
     }
     guarded(|| {
         let slice = unsafe { std::slice::from_raw_parts_mut(out, max_samples) };
-        CALLS.lock().ok().and_then(|mut c| c.get_mut(&handle).map(|e| e.pull_speaker(slice) as isize))
+        CALLS
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get_mut(&handle).map(|e| e.pull_speaker(slice) as isize))
     })
     .flatten()
     .unwrap_or(-1)

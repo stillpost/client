@@ -7,8 +7,8 @@
 
 pub use pamp as protocol;
 
-pub mod client;
 pub mod call;
+pub mod client;
 pub mod ffi;
 pub mod qr;
 pub mod sframe;

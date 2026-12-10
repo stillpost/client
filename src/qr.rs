@@ -148,7 +148,10 @@ pub fn png(payload: &str, size: u32) -> Result<Vec<u8>, String> {
             if !d {
                 continue;
             }
-            let (x0, y0) = ((c as f64 * m).floor() as usize, (r as f64 * m).floor() as usize);
+            let (x0, y0) = (
+                (c as f64 * m).floor() as usize,
+                (r as f64 * m).floor() as usize,
+            );
             let x1 = ((x0 as f64 + m) as usize).min(size);
             let y1 = ((y0 as f64 + m) as usize).min(size);
             for y in y0..y1 {
@@ -212,7 +215,9 @@ pub fn png(payload: &str, size: u32) -> Result<Vec<u8>, String> {
             for i in 0..=steps {
                 let t = i as f64 / steps as f64;
                 let u = 1.0 - t;
-                let b = |a: f64, b: f64, c: f64, d: f64| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+                let b = |a: f64, b: f64, c: f64, d: f64| {
+                    u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+                };
                 let x = mx + scale * (b(p0.0, p1.0, p2.0, p3.0) - 256.0);
                 let y = my + scale * (b(p0.1, p1.1, p2.1, p3.1) - 256.0);
                 stamp(&mut px, x, y, 7.5 * scale, INK);
@@ -244,7 +249,9 @@ pub fn png(payload: &str, size: u32) -> Result<Vec<u8>, String> {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().map_err(|e| format!("qr: {e}"))?;
-        writer.write_image_data(&px).map_err(|e| format!("qr: {e}"))?;
+        writer
+            .write_image_data(&px)
+            .map_err(|e| format!("qr: {e}"))?;
     }
     Ok(scratch)
 }

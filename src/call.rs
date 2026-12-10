@@ -17,14 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opus::{Application, Channels, Decoder, Encoder};
+use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
-use webrtc::api::APIBuilder;
 use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
@@ -87,9 +87,17 @@ impl Shared {
 
     fn decrypt_frame(&self, payload: &[u8]) -> Option<Vec<u8>> {
         let keys = self.keys.lock().ok()?;
-        sframe::decrypt(&keys.recv.values().map(|k| (k.kid, k.clone())).collect::<Vec<_>>(), payload, &[])
-            .ok()
-            .map(|(_, _, pt)| pt)
+        sframe::decrypt(
+            &keys
+                .recv
+                .values()
+                .map(|k| (k.kid, k.clone()))
+                .collect::<Vec<_>>(),
+            payload,
+            &[],
+        )
+        .ok()
+        .map(|(_, _, pt)| pt)
     }
 }
 
@@ -101,26 +109,48 @@ pub struct CallEngine {
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("call: runtime"))
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("call: runtime")
+    })
 }
 
 fn ice_servers(json: &str) -> Vec<RTCIceServer> {
     // [{urls: [..], username, credential}] — the relay's ICE_SERVERS shape,
     // passed through from the native client.
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return vec![] };
-    let Some(list) = v.as_array() else { return vec![] };
-    list.iter().filter_map(|s| {
-        let urls = match s.get("urls")? {
-            serde_json::Value::String(u) => vec![u.clone()],
-            serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-            _ => return None,
-        };
-        Some(RTCIceServer {
-            urls,
-            username: s.get("username").and_then(|u| u.as_str()).unwrap_or("").to_string(),
-            credential: s.get("credential").and_then(|c| c.as_str()).unwrap_or("").to_string(),
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return vec![];
+    };
+    let Some(list) = v.as_array() else {
+        return vec![];
+    };
+    list.iter()
+        .filter_map(|s| {
+            let urls = match s.get("urls")? {
+                serde_json::Value::String(u) => vec![u.clone()],
+                serde_json::Value::Array(a) => a
+                    .iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect(),
+                _ => return None,
+            };
+            Some(RTCIceServer {
+                urls,
+                username: s
+                    .get("username")
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                credential: s
+                    .get("credential")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            })
         })
-    }).collect()
+        .collect()
 }
 
 impl CallEngine {
@@ -143,20 +173,32 @@ impl CallEngine {
                 ice_servers: ice_servers(ice_json),
                 ..Default::default()
             };
-            let pc: Arc<RTCPeerConnection> = Arc::new(api.new_peer_connection(config).await.map_err(|e| e.to_string())?);
+            let pc: Arc<RTCPeerConnection> = Arc::new(
+                api.new_peer_connection(config)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
             let track = Arc::new(TrackLocalStaticSample::new(
-                RTCRtpCodecCapability { mime_type: "audio/opus".into(), ..Default::default() },
+                RTCRtpCodecCapability {
+                    mime_type: "audio/opus".into(),
+                    ..Default::default()
+                },
                 "sp-audio".into(),
                 "stillpost".into(),
             ));
-            pc.add_track(track.clone()).await.map_err(|e| e.to_string())?;
+            pc.add_track(track.clone())
+                .await
+                .map_err(|e| e.to_string())?;
 
             let sh = Arc::new(Shared {
                 pc: pc.clone(),
                 track: track.clone(),
                 mic: Mutex::new(Vec::new()),
                 speaker: Mutex::new(Vec::new()),
-                keys: Mutex::new(Keys { send: None, recv: HashMap::new() }),
+                keys: Mutex::new(Keys {
+                    send: None,
+                    recv: HashMap::new(),
+                }),
                 ctr: AtomicU64::new(0),
                 closed: AtomicU64::new(0),
             });
@@ -181,7 +223,9 @@ impl CallEngine {
                             if sh.closed.load(Ordering::SeqCst) == 1 {
                                 return;
                             }
-                            let Some(pt) = sh.decrypt_frame(&packet.payload) else { continue };
+                            let Some(pt) = sh.decrypt_frame(&packet.payload) else {
+                                continue;
+                            };
                             let mut pcm = vec![0i16; FRAME_SAMPLES * 4];
                             match decoder.decode(&pt, &mut pcm, false) {
                                 Ok(count) if count > 0 => {
@@ -202,14 +246,17 @@ impl CallEngine {
                 })
             }));
 
-            pc.on_peer_connection_state_change(Box::new(move |_: RTCPeerConnectionState| Box::pin(async move {})));
+            pc.on_peer_connection_state_change(Box::new(move |_: RTCPeerConnectionState| {
+                Box::pin(async move {})
+            }));
 
             // The pacer: frames the microphone at 20 ms, encodes opus,
             // SFrame-encrypts, and hands the ciphertext to the track. No
             // key yet means the frame is dropped, never sent in the clear.
             let pace_sh = sh.clone();
             runtime().spawn(async move {
-                let mut encoder = match Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip) {
+                let mut encoder = match Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip)
+                {
                     Ok(e) => e,
                     Err(_) => return,
                 };
@@ -238,7 +285,14 @@ impl CallEngine {
                         Err(_) => continue,
                     };
                     if let Some(ct) = pace_sh.encrypt_frame(&opus_buf[..n]) {
-                        let _ = pace_sh.track.write_sample(&webrtc::media::Sample { data: bytes::Bytes::from(ct), duration: Duration::from_millis(FRAME_MS), ..Default::default() }).await;
+                        let _ = pace_sh
+                            .track
+                            .write_sample(&webrtc::media::Sample {
+                                data: bytes::Bytes::from(ct),
+                                duration: Duration::from_millis(FRAME_MS),
+                                ..Default::default()
+                            })
+                            .await;
                     }
                 }
             });
@@ -251,8 +305,17 @@ impl CallEngine {
     /// completes (§16.7), so a call uses only a handful of signals.
     pub fn offer(&self) -> Result<String, String> {
         runtime().block_on(async {
-            let offer = self.sh.pc.create_offer(None).await.map_err(|e| e.to_string())?;
-            self.sh.pc.set_local_description(offer).await.map_err(|e| e.to_string())?;
+            let offer = self
+                .sh
+                .pc
+                .create_offer(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.sh
+                .pc
+                .set_local_description(offer)
+                .await
+                .map_err(|e| e.to_string())?;
             let mut done = self.sh.pc.gathering_complete_promise().await;
             let _ = done.recv().await;
             Ok(self
@@ -268,10 +331,24 @@ impl CallEngine {
     /// Answer a received offer; returns the gathered answer SDP.
     pub fn answer(&self, remote_sdp: &str) -> Result<String, String> {
         runtime().block_on(async {
-            let offer = RTCSessionDescription::offer(remote_sdp.to_string()).map_err(|e| e.to_string())?;
-            self.sh.pc.set_remote_description(offer).await.map_err(|e| e.to_string())?;
-            let answer = self.sh.pc.create_answer(None).await.map_err(|e| e.to_string())?;
-            self.sh.pc.set_local_description(answer).await.map_err(|e| e.to_string())?;
+            let offer =
+                RTCSessionDescription::offer(remote_sdp.to_string()).map_err(|e| e.to_string())?;
+            self.sh
+                .pc
+                .set_remote_description(offer)
+                .await
+                .map_err(|e| e.to_string())?;
+            let answer = self
+                .sh
+                .pc
+                .create_answer(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.sh
+                .pc
+                .set_local_description(answer)
+                .await
+                .map_err(|e| e.to_string())?;
             let mut done = self.sh.pc.gathering_complete_promise().await;
             let _ = done.recv().await;
             Ok(self
@@ -287,8 +364,13 @@ impl CallEngine {
     /// The offerer consumes the answer.
     pub fn set_answer(&self, remote_sdp: &str) -> Result<(), String> {
         runtime().block_on(async {
-            let answer = RTCSessionDescription::answer(remote_sdp.to_string()).map_err(|e| e.to_string())?;
-            self.sh.pc.set_remote_description(answer).await.map_err(|e| e.to_string())?;
+            let answer =
+                RTCSessionDescription::answer(remote_sdp.to_string()).map_err(|e| e.to_string())?;
+            self.sh
+                .pc
+                .set_remote_description(answer)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok(())
         })
     }
@@ -297,7 +379,10 @@ impl CallEngine {
     /// decrypts only `peer_kid`. Base keys come from the call secret.
     pub fn set_keys(&self, my_kid: u64, peer_kid: u64, call_secret: &[u8]) -> Result<(), String> {
         let send = sframe::derive_key(my_kid, &sframe::media_base_key(call_secret, my_kid as u8));
-        let peer = sframe::derive_key(peer_kid, &sframe::media_base_key(call_secret, peer_kid as u8));
+        let peer = sframe::derive_key(
+            peer_kid,
+            &sframe::media_base_key(call_secret, peer_kid as u8),
+        );
         let mut keys = self.sh.keys.lock().map_err(|_| "call: keys poisoned")?;
         keys.send = Some(send);
         keys.recv.insert(peer_kid, peer);

@@ -3,7 +3,6 @@
 
 use stillpost_client::qr;
 
-
 #[test]
 fn matrix_shape_and_quiet_zone() {
     let (total, grid) = qr::matrix("stillpost://pair?host=stillpost.dev&code=ABCD1234").unwrap();
@@ -13,7 +12,10 @@ fn matrix_shape_and_quiet_zone() {
     // clear regardless).
     for i in 0..total {
         assert!(!grid[i], "top quiet zone module {i}");
-        assert!(!grid[(total - 1) * total + i], "bottom quiet zone module {i}");
+        assert!(
+            !grid[(total - 1) * total + i],
+            "bottom quiet zone module {i}"
+        );
     }
     // Something is dark.
     assert!(grid.iter().any(|&d| d));
@@ -32,7 +34,11 @@ fn svg_carries_the_mark() {
 fn png_is_valid_and_sized() {
     let bytes = qr::png("stillpost://test", 480).unwrap();
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-    assert!(bytes.len() > 10_000, "a 480px RGBA code is not tiny: {}", bytes.len());
+    assert!(
+        bytes.len() > 10_000,
+        "a 480px RGBA code is not tiny: {}",
+        bytes.len()
+    );
 }
 
 #[test]
@@ -49,6 +55,8 @@ fn centre_is_knocked_out() {
     // Within the mark card there are no data modules painted. The card
     // is ~0.213 of the side, so sample the middle row across ±0.09 of it.
     let span = (total as f64 * 0.09) as usize;
-    let dark_in_centre = (c - span..=c + span).filter(|&x| grid[c * total + x]).count();
+    let dark_in_centre = (c - span..=c + span)
+        .filter(|&x| grid[c * total + x])
+        .count();
     assert_eq!(dark_in_centre, 0, "modules survive inside the mark card");
 }

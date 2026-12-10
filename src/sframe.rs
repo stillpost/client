@@ -2,9 +2,9 @@
 //! the SPT/1 media profile (§16.3). Direct port of the web client's
 //! `sframe.ts` and pinned to the same RFC 9605 Appendix C vectors.
 
+use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use aes_gcm::aead::consts::U12;
 use hkdf::Hkdf;
 use sha2::{Sha256, Sha512};
 
@@ -30,7 +30,8 @@ pub fn encode_header(kid: u64, ctr: u64) -> Vec<u8> {
     } else {
         config |= ctr as u8;
     }
-    let mut out = Vec::with_capacity(1 + if x { kb.len() } else { 0 } + if y { cb.len() } else { 0 });
+    let mut out =
+        Vec::with_capacity(1 + if x { kb.len() } else { 0 } + if y { cb.len() } else { 0 });
     out.push(config);
     if x {
         out.extend_from_slice(&kb);
@@ -76,7 +77,12 @@ pub fn decode_header(b: &[u8]) -> Result<(u64, u64, usize), &'static str> {
 }
 
 fn minimal(v: u64) -> Vec<u8> {
-    let mut b: Vec<u8> = v.to_be_bytes().iter().skip_while(|&&x| x == 0).copied().collect();
+    let mut b: Vec<u8> = v
+        .to_be_bytes()
+        .iter()
+        .skip_while(|&&x| x == 0)
+        .copied()
+        .collect();
     if b.is_empty() {
         b.push(0);
     }
@@ -117,9 +123,15 @@ pub fn derive_key(kid: u64, base_key: &[u8]) -> SFrameKey {
         info
     };
     let hk = Hkdf::<Sha512>::new(Some(&[]), base_key);
-    let mut key = SFrameKey { kid, raw_key: [0u8; NK], salt: [0u8; NN] };
-    hk.expand(&label("key"), &mut key.raw_key).expect("sframe: key expansion");
-    hk.expand(&label("salt"), &mut key.salt).expect("sframe: salt expansion");
+    let mut key = SFrameKey {
+        kid,
+        raw_key: [0u8; NK],
+        salt: [0u8; NN],
+    };
+    hk.expand(&label("key"), &mut key.raw_key)
+        .expect("sframe: key expansion");
+    hk.expand(&label("salt"), &mut key.salt)
+        .expect("sframe: salt expansion");
     key
 }
 
@@ -133,13 +145,24 @@ fn nonce(salt: &[u8; NN], ctr: u64) -> Nonce<U12> {
 }
 
 /// Encrypts one frame: header ‖ AEAD(key, salt ⊕ ctr, header ‖ metadata, pt).
-pub fn encrypt(k: &SFrameKey, ctr: u64, plaintext: &[u8], metadata: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub fn encrypt(
+    k: &SFrameKey,
+    ctr: u64,
+    plaintext: &[u8],
+    metadata: &[u8],
+) -> Result<Vec<u8>, &'static str> {
     let header = encode_header(k.kid, ctr);
     let cipher = Aes256Gcm::new((&k.raw_key).into());
     let mut aad = header.clone();
     aad.extend_from_slice(metadata);
     let ct = cipher
-        .encrypt(&nonce(&k.salt, ctr), Payload { msg: plaintext, aad: &aad })
+        .encrypt(
+            &nonce(&k.salt, ctr),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
         .map_err(|_| "sframe: encrypt failed")?;
     let mut out = header;
     out.extend_from_slice(&ct);
@@ -147,9 +170,17 @@ pub fn encrypt(k: &SFrameKey, ctr: u64, plaintext: &[u8], metadata: &[u8]) -> Re
 }
 
 /// Decrypts one frame with the key for its KID; errors on any failure.
-pub fn decrypt(keys: &[(u64, SFrameKey)], frame: &[u8], metadata: &[u8]) -> Result<(u64, u64, Vec<u8>), &'static str> {
+pub fn decrypt(
+    keys: &[(u64, SFrameKey)],
+    frame: &[u8],
+    metadata: &[u8],
+) -> Result<(u64, u64, Vec<u8>), &'static str> {
     let (kid, ctr, len) = decode_header(frame)?;
-    let k = keys.iter().find(|(id, _)| *id == kid).map(|(_, k)| k).ok_or("sframe: unknown KID")?;
+    let k = keys
+        .iter()
+        .find(|(id, _)| *id == kid)
+        .map(|(_, k)| k)
+        .ok_or("sframe: unknown KID")?;
     if frame.len() < len + NT {
         return Err("sframe: short frame");
     }
@@ -157,7 +188,13 @@ pub fn decrypt(keys: &[(u64, SFrameKey)], frame: &[u8], metadata: &[u8]) -> Resu
     let mut aad = frame[..len].to_vec();
     aad.extend_from_slice(metadata);
     let pt = cipher
-        .decrypt(&nonce(&k.salt, ctr), Payload { msg: &frame[len..], aad: &aad })
+        .decrypt(
+            &nonce(&k.salt, ctr),
+            Payload {
+                msg: &frame[len..],
+                aad: &aad,
+            },
+        )
         .map_err(|_| "sframe: decrypt failed")?;
     Ok((kid, ctr, pt))
 }

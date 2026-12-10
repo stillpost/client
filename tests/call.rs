@@ -5,7 +5,9 @@
 use stillpost_client::call::{CallEngine, CallState};
 
 fn tone(seed: f64, n: usize) -> Vec<i16> {
-    (0..n).map(|i| ((seed + i as f64 * 0.05).sin() * 8000.0) as i16).collect()
+    (0..n)
+        .map(|i| ((seed + i as f64 * 0.05).sin() * 8000.0) as i16)
+        .collect()
 }
 
 #[test]
@@ -16,7 +18,10 @@ fn leg_round_trip() {
     let offer = a.offer().expect("offer");
     assert!(offer.contains("m=audio"), "audio in the offer");
     assert!(offer.contains("opus"), "opus in the offer");
-    assert!(offer.contains("a=candidate"), "ICE gathered inside the SDP (§16.7)");
+    assert!(
+        offer.contains("a=candidate"),
+        "ICE gathered inside the SDP (§16.7)"
+    );
 
     let answer = b.answer(&offer).expect("answer");
     assert!(answer.contains("m=audio"), "audio in the answer");
@@ -37,7 +42,12 @@ fn leg_round_trip() {
         if a.state() == CallState::Failed || b.state() == CallState::Failed {
             panic!("a leg failed: a={:?} b={:?}", a.state(), b.state());
         }
-        assert!(std::time::Instant::now() < deadline, "never connected: a={:?} b={:?}", a.state(), b.state());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never connected: a={:?} b={:?}",
+            a.state(),
+            b.state()
+        );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
@@ -52,12 +62,24 @@ fn leg_round_trip() {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mut sink = vec![0i16; 4800];
         let got_b = b.pull_speaker(&mut sink);
-        b_heard += sink[..got_b].iter().map(|&s| i64::from(s.abs() > 100)).sum::<i64>();
+        b_heard += sink[..got_b]
+            .iter()
+            .map(|&s| i64::from(s.abs() > 100))
+            .sum::<i64>();
         let got_a = a.pull_speaker(&mut sink);
-        a_heard += sink[..got_a].iter().map(|&s| i64::from(s.abs() > 100)).sum::<i64>();
+        a_heard += sink[..got_a]
+            .iter()
+            .map(|&s| i64::from(s.abs() > 100))
+            .sum::<i64>();
     }
-    assert!(b_heard > 500, "b heard a: only {b_heard} live samples of ~4800");
-    assert!(a_heard > 500, "a heard b: only {a_heard} live samples of ~4800");
+    assert!(
+        b_heard > 500,
+        "b heard a: only {b_heard} live samples of ~4800"
+    );
+    assert!(
+        a_heard > 500,
+        "a heard b: only {a_heard} live samples of ~4800"
+    );
 
     a.close();
     b.close();
