@@ -1,0 +1,15 @@
+[package]
+name = "pamp-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PAMP terminal client (ratatui)."
+
+[[bin]]
+name = "pamp-tui"
+path = "src/main.rs"
+
+[dependencies]
+pamp-client.workspace = true
+ratatui.workspace = true

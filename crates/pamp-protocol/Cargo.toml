@@ -1,0 +1,13 @@
+[package]
+name = "pamp-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PAMP protocol core: types, key schedule, ratchet. No I/O, no async, no networking."
+
+[dependencies]
+hkdf.workspace = true
+sha2.workspace = true
+hmac = "0.13"
+getrandom.workspace = true

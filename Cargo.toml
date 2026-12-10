@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/pamp-protocol", "crates/pamp-client", "tui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/stillpost/client"
+
+[workspace.dependencies]
+pamp-protocol = { path = "crates/pamp-protocol" }
+pamp-client = { path = "crates/pamp-client" }
+hkdf = "0.13"
+sha2 = "0.11"
+getrandom = "0.3"
+ratatui = "0.29"

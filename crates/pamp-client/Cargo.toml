@@ -1,0 +1,11 @@
+[package]
+name = "pamp-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PAMP client library: storage, sync, device management. Depends on pamp-protocol."
+
+[dependencies]
+pamp-protocol.workspace = true
+getrandom.workspace = true
