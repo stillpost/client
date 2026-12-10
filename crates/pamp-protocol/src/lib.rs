@@ -4,14 +4,24 @@
 //! can be tested against the test vectors without a runtime.
 
 pub mod cbor;
+pub mod content;
 pub mod envelope;
 pub mod error;
+pub mod identity;
 pub mod locator;
+pub mod rooms;
+pub mod session;
+pub mod sync;
 
 pub use cbor::{Value, decode, encode};
+pub use content::{Attachment, ChunkRef, Content, Poll, ViewOnce};
 pub use envelope::{Envelope, EnvelopeEntry, EnvelopeFile};
 pub use error::{Error, Result};
+pub use identity::{DeviceEntry, IntroKey, OneTimeKem, Revocation, Roster, SuccessionStatement};
 pub use locator::{HomeEntry, KtProof, LocatorRecord};
+pub use rooms::{Candidate, ChannelPost, DsTakeover, RoomCommit, RoomCreate};
+pub use session::{HybridKemCt, Rekey, SessionInit};
+pub use sync::{BackupContainer, ConversationEntry, ReadWatermark, SyncBlob, SyncPayload};
 
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
