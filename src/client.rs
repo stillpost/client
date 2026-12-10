@@ -10,9 +10,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
+use pamp::crypto::RootPublicKey;
 use pamp::{AccountId, DepositRequest, Envelope, FetchRequest, KeySchedule, key_schedule};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -100,9 +102,80 @@ pub struct Identity {
     pub device_id: String,
     /// The device name.
     pub name: String,
+    /// Root Ed448 seed and ML-KEM seed, as hex. Present only on the
+    /// device that holds the recovery material.
+    #[serde(default)]
+    pub root_seed: String,
+    /// Device Ed448 and ML-DSA seeds, as hex.
+    #[serde(default)]
+    pub device_sig_seed: String,
+    /// Device X448 and ML-KEM seeds, as hex.
+    #[serde(default)]
+    pub device_kem_seed: String,
+    /// Device hybrid signature public key, as hex.
+    #[serde(default)]
+    pub device_sig_pk: String,
+    /// Device hybrid KEM public key, as hex.
+    #[serde(default)]
+    pub device_kem_pk: String,
 }
 
 impl Identity {
+    fn generate(name: &str) -> Result<Self> {
+        use pamp::crypto as c;
+        let (root_sk, root_pk) = c::root_keygen()?;
+        let (sig_sk, sig_pk) = c::device_sig_keygen()?;
+        let (kem_sk, kem_pk) = c::kem_keygen()?;
+        Ok(Identity {
+            account_id: hex_encode(&c::account_id(&root_pk)?),
+            device_id: hex_encode(&c::device_id(&sig_pk, &kem_pk)?),
+            name: name.to_string(),
+            root_seed: hex_encode(&root_sk.to_seed()),
+            device_sig_seed: hex_encode(&sig_sk.to_seed()),
+            device_kem_seed: hex_encode(&kem_sk.to_seed()),
+            device_sig_pk: hex_encode(&sig_pk.to_bytes()),
+            device_kem_pk: hex_encode(&kem_pk.to_bytes()),
+        })
+    }
+
+    fn has_keys(&self) -> bool {
+        !self.device_sig_seed.is_empty() && !self.device_kem_seed.is_empty()
+    }
+
+    pub fn root_secret(&self) -> Result<pamp::crypto::RootSecretKey> {
+        Ok(pamp::crypto::RootSecretKey::from_seed(&hex_decode(
+            &self.root_seed,
+        )?)?)
+    }
+
+    pub fn root_public(&self) -> Result<RootPublicKey> {
+        Ok(self.root_secret()?.public())
+    }
+
+    pub fn device_sig_secret(&self) -> Result<pamp::crypto::DeviceSigSecretKey> {
+        Ok(pamp::crypto::DeviceSigSecretKey::from_seed(&hex_decode(
+            &self.device_sig_seed,
+        )?)?)
+    }
+
+    pub fn device_kem_secret(&self) -> Result<pamp::crypto::KemSecretKey> {
+        Ok(pamp::crypto::KemSecretKey::from_seed(&hex_decode(
+            &self.device_kem_seed,
+        )?)?)
+    }
+
+    pub fn device_sig_public(&self) -> Result<pamp::crypto::DeviceSigPublicKey> {
+        Ok(pamp::crypto::DeviceSigPublicKey::from_bytes(&hex_decode(
+            &self.device_sig_pk,
+        )?)?)
+    }
+
+    pub fn device_kem_public(&self) -> Result<pamp::crypto::KemPublicKey> {
+        Ok(pamp::crypto::KemPublicKey::from_bytes(&hex_decode(
+            &self.device_kem_pk,
+        )?)?)
+    }
+
     pub fn account_bytes(&self) -> Result<AccountId> {
         let v = hex_decode(&self.account_id)?;
         v.try_into()
@@ -160,6 +233,29 @@ pub struct Contact {
     pub verified: bool,
 }
 
+/// One message held in the local store.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredMessage {
+    pub peer: String,
+    /// `in` or `out`.
+    pub direction: String,
+    pub content_type: u64,
+    pub payload_hex: String,
+    pub at: u64,
+    #[serde(default)]
+    pub parent_id: u64,
+}
+
+impl StoredMessage {
+    pub fn payload(&self) -> Vec<u8> {
+        hex_decode(&self.payload_hex).unwrap_or_default()
+    }
+
+    pub fn text(&self) -> Option<String> {
+        String::from_utf8(self.payload()).ok()
+    }
+}
+
 /// The client state that is written to disk.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct State {
@@ -169,6 +265,7 @@ struct State {
     contacts: BTreeMap<String, Contact>,
     rooms: BTreeMap<String, String>,
     channel_posts: Vec<String>,
+    messages: Vec<StoredMessage>,
 }
 
 /// A Stillpost client.
@@ -180,27 +277,21 @@ pub struct Client {
     pub contacts: BTreeMap<String, Contact>,
     pub rooms: BTreeMap<String, String>,
     pub channel_posts: Vec<String>,
+    pub messages: Vec<StoredMessage>,
 }
 
 impl Client {
     /// Creates a new identity and an empty store.
     pub fn create(config: Config) -> Result<Self> {
-        let mut account = [0u8; 48];
-        let mut device = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut account);
-        rand::rngs::OsRng.fill_bytes(&mut device);
         let client = Client {
-            identity: Identity {
-                account_id: hex_encode(&account),
-                device_id: hex_encode(&device),
-                name: config.device_name.clone(),
-            },
+            identity: Identity::generate(&config.device_name)?,
             config,
             sessions: BTreeMap::new(),
             outbox: Vec::new(),
             contacts: BTreeMap::new(),
             rooms: BTreeMap::new(),
             channel_posts: Vec::new(),
+            messages: Vec::new(),
         };
         client.save()?;
         Ok(client)
@@ -211,7 +302,7 @@ impl Client {
         let path = state_path(&config.storage);
         let raw = fs::read_to_string(&path)?;
         let state: State = serde_json::from_str(&raw)?;
-        Ok(Client {
+        let mut client = Client {
             config,
             identity: state.identity,
             sessions: state.sessions,
@@ -219,7 +310,13 @@ impl Client {
             contacts: state.contacts,
             rooms: state.rooms,
             channel_posts: state.channel_posts,
-        })
+            messages: state.messages,
+        };
+        if !client.identity.has_keys() {
+            client.identity = Identity::generate(&client.identity.name.clone())?;
+            client.save()?;
+        }
+        Ok(client)
     }
 
     /// Loads a client, or creates one when the store does not exist.
@@ -231,17 +328,22 @@ impl Client {
         }
     }
 
-    /// Writes the client state to disk.
-    pub fn save(&self) -> Result<()> {
-        fs::create_dir_all(&self.config.storage)?;
-        let state = State {
+    fn state(&self) -> State {
+        State {
             identity: self.identity.clone(),
             sessions: self.sessions.clone(),
             outbox: self.outbox.clone(),
             contacts: self.contacts.clone(),
             rooms: self.rooms.clone(),
             channel_posts: self.channel_posts.clone(),
-        };
+            messages: self.messages.clone(),
+        }
+    }
+
+    /// Writes the client state to disk.
+    pub fn save(&self) -> Result<()> {
+        fs::create_dir_all(&self.config.storage)?;
+        let state = self.state();
         let raw = serde_json::to_string_pretty(&state)?;
         fs::write(state_path(&self.config.storage), raw)?;
         Ok(())
@@ -268,6 +370,32 @@ impl Client {
         self.sessions.insert(key.clone(), Session::new(peer, &keys));
         self.save()?;
         self.sessions.get(&key).ok_or_else(|| Error::NotFound(key))
+    }
+
+    /// Starts a session with a peer from their intro KEM key. Returns the
+    /// hybrid ciphertext to send in the first message.
+    pub fn start_session(
+        &mut self,
+        peer: &AccountId,
+        peer_kem: &pamp::crypto::KemPublicKey,
+        psk: &[u8; 32],
+    ) -> Result<Vec<u8>> {
+        let (ss, ct) = pamp::crypto::kem_encapsulate(peer_kem)?;
+        self.open_session(peer, &ss, psk)?;
+        Ok(ct)
+    }
+
+    /// Accepts a session from a peer with the hybrid ciphertext from their
+    /// first message.
+    pub fn accept_session(
+        &mut self,
+        peer: &AccountId,
+        ct: &[u8],
+        psk: &[u8; 32],
+    ) -> Result<&Session> {
+        let sk = self.identity.device_kem_secret()?;
+        let ss = pamp::crypto::kem_decapsulate(&sk, ct)?;
+        self.open_session(peer, &ss, psk)
     }
 
     /// Seals one message for a peer and queues its envelope.
@@ -369,20 +497,34 @@ impl Client {
         &self.contacts
     }
 
-    /// Seals one text message and deposits it at the relay.
-    pub fn send_text(
+    /// Seals one content item and deposits it at the relay.
+    pub fn send_content(
         &mut self,
         peer: &AccountId,
-        text: &str,
+        content_type: u64,
+        payload: &[u8],
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<DepositAck> {
+        self.send_with(peer, content_type, payload, 0, transport, capability)
+    }
+
+    /// Seals one content item with a parent message and deposits it.
+    pub fn send_with(
+        &mut self,
+        peer: &AccountId,
+        content_type: u64,
+        payload: &[u8],
+        parent_id: u64,
         transport: &dyn Transport,
         capability: &[u8],
     ) -> Result<DepositAck> {
         let content = pamp::Content {
-            content_type: 1,
-            payload: text.as_bytes().to_vec(),
+            content_type,
+            payload: payload.to_vec(),
             ttl_seconds: 0,
             thread_id: 0,
-            parent_id: 0,
+            parent_id,
         };
         let body = content.encode()?;
         self.seal(peer, &body)?;
@@ -394,8 +536,92 @@ impl Client {
         let req = self.deposit_request(&item)?;
         let ack = transport.deposit(&req, capability)?;
         self.outbox.pop();
+        self.messages.push(StoredMessage {
+            peer: hex_encode(peer),
+            direction: "out".into(),
+            content_type,
+            payload_hex: hex_encode(payload),
+            at: now_secs(),
+            parent_id,
+        });
         self.save()?;
         Ok(ack)
+    }
+
+    /// Sends a reply to `parent_id`.
+    pub fn send_reply(
+        &mut self,
+        peer: &AccountId,
+        parent_id: u64,
+        text: &str,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<DepositAck> {
+        self.send_with(peer, 4, text.as_bytes(), parent_id, transport, capability)
+    }
+
+    /// Edits a message. The payload is the new text.
+    pub fn send_edit(
+        &mut self,
+        peer: &AccountId,
+        target_id: u64,
+        text: &str,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<DepositAck> {
+        self.send_with(peer, 5, text.as_bytes(), target_id, transport, capability)
+    }
+
+    /// Reacts to a message. The payload is the reaction text.
+    pub fn send_reaction(
+        &mut self,
+        peer: &AccountId,
+        target_id: u64,
+        reaction: &str,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<DepositAck> {
+        self.send_with(
+            peer,
+            3,
+            reaction.as_bytes(),
+            target_id,
+            transport,
+            capability,
+        )
+    }
+
+    /// Withdraws a message.
+    pub fn withdraw(
+        &mut self,
+        peer: &AccountId,
+        target_id: u64,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<DepositAck> {
+        self.send_with(peer, 6, &[], target_id, transport, capability)
+    }
+
+    /// Registers a push subscription and returns the wake-up token.
+    pub fn subscribe_push(
+        &self,
+        endpoint: &str,
+        keys: &[u8],
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<Vec<u8>> {
+        transport.push_subscribe(endpoint, keys, capability)
+    }
+
+    /// Seals one text message and deposits it at the relay.
+    pub fn send_text(
+        &mut self,
+        peer: &AccountId,
+        text: &str,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<DepositAck> {
+        self.send_content(peer, 1, text.as_bytes(), transport, capability)
     }
 
     /// Fetches, opens, and acknowledges every message from a peer.
@@ -412,6 +638,14 @@ impl Client {
         for fetched in resp.envelopes {
             let plain = self.open_envelope(peer, &fetched.envelope)?;
             if let Ok(content) = pamp::Content::decode(&plain) {
+                self.messages.push(StoredMessage {
+                    peer: hex_encode(peer),
+                    direction: "in".into(),
+                    content_type: content.content_type,
+                    payload_hex: hex_encode(&content.payload),
+                    at: now_secs(),
+                    parent_id: content.parent_id,
+                });
                 if content.content_type == 1 {
                     if let Ok(text) = String::from_utf8(content.payload) {
                         out.push(text);
@@ -420,7 +654,177 @@ impl Client {
             }
             transport.ack(&fetched.envelope.mailbox_token, capability, fetched.seq)?;
         }
+        self.save()?;
         Ok(out)
+    }
+
+    /// Case-insensitive search over stored text messages.
+    pub fn search(&self, query: &str) -> Vec<&StoredMessage> {
+        let q = query.to_lowercase();
+        self.messages
+            .iter()
+            .filter(|m| {
+                m.text()
+                    .map(|t| t.to_lowercase().contains(&q))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// Builds this device's roster entry, signed by the root key.
+    pub fn roster(&self, version: u64) -> Result<pamp::Roster> {
+        let now = now_secs();
+        let sig_pk = self.identity.device_sig_public()?;
+        let kem_pk = self.identity.device_kem_public()?;
+        let entry = pamp::DeviceEntry {
+            device_id: self.identity.device_bytes()?,
+            sig_pk: sig_pk.to_bytes(),
+            kem_pk: pamp::HybridKemPk {
+                pk_x: kem_pk.x,
+                pk_ml: kem_pk.ml.clone(),
+            },
+            lease_start: now,
+            lease_end: now + 30 * 86_400,
+            role: 1,
+            status: 1,
+        };
+        let mut roster = pamp::Roster {
+            account_id: self.identity.account_bytes()?,
+            version,
+            devices: vec![entry],
+            root_sig: Vec::new(),
+        };
+        let root = self.identity.root_secret()?;
+        roster.root_sig = pamp::crypto::root_sign(&root, &roster.encode()?);
+        Ok(roster)
+    }
+
+    /// Publishes a locator record at the relay.
+    pub fn publish_locator(
+        &self,
+        record: &pamp::LocatorRecord,
+        transport: &dyn Transport,
+        proof: &[u8],
+    ) -> Result<Vec<u8>> {
+        transport.locator_publish(&record.encode()?, &record.root_sig, proof)
+    }
+
+    /// Resolves a contact token to a locator label.
+    pub fn resolve_contact(
+        &self,
+        contact_token: &[u8],
+        transport: &dyn Transport,
+    ) -> Result<Vec<u8>> {
+        transport.locator_resolve(contact_token)
+    }
+
+    /// Verifies a roster against an account root public key.
+    pub fn verify_roster(roster: &pamp::Roster, root: &RootPublicKey) -> Result<()> {
+        let mut unsigned = roster.clone();
+        unsigned.root_sig.clear();
+        pamp::crypto::root_verify(root, &unsigned.encode()?, &roster.root_sig)?;
+        Ok(())
+    }
+
+    /// Builds this device's locator record, signed by the root key.
+    pub fn locator(&self, version: u64, home: pamp::HomeEntry) -> Result<pamp::LocatorRecord> {
+        use rand::RngCore;
+        let kem_pk = self.identity.device_kem_public()?;
+        let mut contact_token = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut contact_token);
+        let mut record = pamp::LocatorRecord {
+            account_id: self.identity.account_bytes()?,
+            version,
+            devices: vec![self.identity.device_bytes()?],
+            homes: vec![home],
+            intro_key: pamp::IntroKey {
+                intro_kem_pk: pamp::HybridKemPk {
+                    pk_x: kem_pk.x,
+                    pk_ml: kem_pk.ml.clone(),
+                },
+                one_time: Vec::new(),
+            },
+            contact_token,
+            issued_at: now_secs(),
+            root_sig: Vec::new(),
+            kt_proof: pamp::KtProof {
+                tree_size: 0,
+                inclusion: Vec::new(),
+                consistency: Vec::new(),
+                vrf_output: Vec::new(),
+                witness_sigs: Vec::new(),
+            },
+        };
+        let root = self.identity.root_secret()?;
+        record.root_sig = pamp::crypto::root_sign(&root, &record.encode()?);
+        Ok(record)
+    }
+
+    /// Encrypts the local store into a password-protected backup.
+    pub fn backup(&self, password: &str) -> Result<pamp::BackupContainer> {
+        let raw = serde_json::to_vec(&self.state())?;
+        Ok(pamp::crypto::backup_seal(&raw, password)?)
+    }
+
+    /// Restores the local store from a backup.
+    pub fn restore(&mut self, container: &pamp::BackupContainer, password: &str) -> Result<()> {
+        let raw = pamp::crypto::backup_open(container, password)?;
+        let state: State = serde_json::from_slice(&raw)?;
+        self.identity = state.identity;
+        self.sessions = state.sessions;
+        self.outbox = state.outbox;
+        self.contacts = state.contacts;
+        self.rooms = state.rooms;
+        self.channel_posts = state.channel_posts;
+        self.messages = state.messages;
+        self.save()
+    }
+
+    /// Encrypts the sync payload and signs it with this device's key.
+    pub fn sync_blob(&self, key: &[u8; 32]) -> Result<pamp::SyncBlob> {
+        let payload = pamp::encode(&self.sync_payload().to_value())?;
+        let mut nonce = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| Error::Crypto(e.to_string()))?;
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce), payload.as_slice())
+            .map_err(|e| Error::Crypto(e.to_string()))?;
+        let mut blob_ct = nonce.to_vec();
+        blob_ct.extend_from_slice(&ct);
+        let signer = self.identity.device_sig_secret()?;
+        let signature = pamp::crypto::device_sign(&signer, &blob_ct);
+        Ok(pamp::SyncBlob {
+            version: 1,
+            payload_ct: blob_ct,
+            signature,
+            counter: now_secs(),
+        })
+    }
+
+    /// Decrypts a sync blob.
+    pub fn apply_sync(&self, blob: &pamp::SyncBlob, key: &[u8; 32]) -> Result<pamp::SyncPayload> {
+        if blob.payload_ct.len() < 12 {
+            return Err(Error::Crypto("short sync blob".into()));
+        }
+        let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| Error::Crypto(e.to_string()))?;
+        let plain = cipher
+            .decrypt(
+                Nonce::from_slice(&blob.payload_ct[..12]),
+                &blob.payload_ct[12..],
+            )
+            .map_err(|e| Error::Crypto(e.to_string()))?;
+        Ok(pamp::SyncPayload::from_value(&pamp::decode(&plain)?)?)
+    }
+
+    /// Bearer capabilities for this client. Push is enabled.
+    pub fn bearer_capabilities(&self) -> pamp::BearerCapabilities {
+        pamp::BearerCapabilities {
+            max_frame: 1 << 20,
+            resume: true,
+            push: true,
+            rekey_cadence: 100,
+            shaping_budget: 1 << 20,
+        }
     }
 
     /// Stores a room the client created or joined.
@@ -471,6 +875,13 @@ impl Client {
             settings: Vec::new(),
         }
     }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn state_path(dir: &Path) -> PathBuf {
@@ -560,10 +971,10 @@ mod tests {
         let mut b = Client::create(cfg_b).unwrap();
         let a_id = a.identity.account_bytes().unwrap();
         let b_id = b.identity.account_bytes().unwrap();
-        let intro = [7u8; 64];
+        let b_kem = b.identity.device_kem_public().unwrap();
         let psk = [0u8; 32];
-        a.open_session(&b_id, &intro, &psk).unwrap();
-        b.open_session(&a_id, &intro, &psk).unwrap();
+        let ct = a.start_session(&b_id, &b_kem, &psk).unwrap();
+        b.accept_session(&a_id, &ct, &psk).unwrap();
         let env = a.seal(&b_id, b"hello").unwrap();
         let got = b.open_envelope(&a_id, &env).unwrap();
         assert_eq!(got, b"hello");

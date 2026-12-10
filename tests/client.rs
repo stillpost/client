@@ -76,6 +76,59 @@ impl Transport for Mock {
 }
 
 #[test]
+fn roster_locator_backup_sync_and_search() {
+    let base =
+        std::env::temp_dir().join(format!("stillpost-client-features-{}", std::process::id()));
+    let mut alice =
+        Client::create(Config::new("http://relay", base.join("alice"), "alice")).unwrap();
+    let mut bob = Client::create(Config::new("http://relay", base.join("bob"), "bob")).unwrap();
+    let alice_id = alice.account_id().unwrap();
+    let bob_id = bob.account_id().unwrap();
+
+    let root = alice.identity.root_public().unwrap();
+    let roster = alice.roster(1).unwrap();
+    Client::verify_roster(&roster, &root).unwrap();
+
+    let home = stillpost_client::protocol::HomeEntry {
+        url: "https://relay.example".into(),
+        home_pk: vec![1; 32],
+        bearer_profile: 1,
+    };
+    let locator = alice.locator(1, home).unwrap();
+    let mut unsigned = locator.clone();
+    unsigned.root_sig.clear();
+    stillpost_client::protocol::crypto::root_verify(
+        &root,
+        &unsigned.encode().unwrap(),
+        &locator.root_sig,
+    )
+    .unwrap();
+
+    let backup = alice.backup("a strong password").unwrap();
+    let mut restored =
+        Client::create(Config::new("http://relay", base.join("restored"), "r")).unwrap();
+    restored.restore(&backup, "a strong password").unwrap();
+    assert_eq!(restored.identity.account_id, alice.identity.account_id);
+
+    let key = [9u8; 32];
+    let blob = alice.sync_blob(&key).unwrap();
+    alice.apply_sync(&blob, &key).unwrap();
+
+    let bob_kem = bob.identity.device_kem_public().unwrap();
+    let psk = [0u8; 32];
+    let ct = alice.start_session(&bob_id, &bob_kem, &psk).unwrap();
+    bob.accept_session(&alice_id, &ct, &psk).unwrap();
+    let relay = Mock::default();
+    alice
+        .send_text(&bob_id, "searchable words", &relay, b"cap")
+        .unwrap();
+    bob.receive_from(&alice_id, &relay, b"cap").unwrap();
+    assert_eq!(bob.search("searchable").len(), 1);
+    assert!(bob.messages.iter().any(|m| m.direction == "in"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn send_and_receive_over_a_relay() {
     let base = std::env::temp_dir().join(format!("stillpost-client-send-{}", std::process::id()));
     let mut alice =
@@ -92,7 +145,15 @@ fn send_and_receive_over_a_relay() {
     alice
         .send_text(&bob_id, "hello bob", &relay, b"cap")
         .unwrap();
+    alice
+        .send_reaction(&bob_id, 1, "thumbs up", &relay, b"cap")
+        .unwrap();
+    alice
+        .send_edit(&bob_id, 1, "hello bob, edited", &relay, b"cap")
+        .unwrap();
     let got = bob.receive_from(&alice_id, &relay, b"cap").unwrap();
     assert_eq!(got, vec!["hello bob".to_string()]);
+    assert!(bob.messages.iter().any(|m| m.content_type == 3));
+    assert!(bob.messages.iter().any(|m| m.content_type == 5));
     let _ = std::fs::remove_dir_all(base);
 }

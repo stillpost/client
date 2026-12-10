@@ -42,6 +42,22 @@ pub trait Transport {
     fn ack(&self, token: &[u8; 32], capability: &[u8], seq: u64) -> Result<()>;
     fn prekey_count(&self, capability: &[u8]) -> Result<u64>;
     fn mailbox_delete(&self, token: &[u8; 32], capability: &[u8]) -> Result<()>;
+
+    fn locator_resolve(&self, _contact_token: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::Transport("locator-resolve not supported".into()))
+    }
+
+    fn locator_get(&self, _vrf_label: &[u8], _include_proof: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+        Err(Error::Transport("locator-get not supported".into()))
+    }
+
+    fn locator_publish(&self, _record: &[u8], _signature: &[u8], _proof: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::Transport("locator-publish not supported".into()))
+    }
+
+    fn push_subscribe(&self, _endpoint: &str, _keys: &[u8], _capability: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::Transport("push not supported".into()))
+    }
 }
 
 /// A PAMP relay over HTTPS.
@@ -160,6 +176,54 @@ impl Transport for HttpTransport {
         ]))?;
         self.post("mailbox-delete", &body, Some(capability))?;
         Ok(())
+    }
+
+    fn locator_resolve(&self, contact_token: &[u8]) -> Result<Vec<u8>> {
+        let body = encode(&Value::Map(vec![(
+            Value::Uint(1),
+            Value::Bytes(contact_token.to_vec()),
+        )]))?;
+        let out = self.post("locator-resolve", &body, None)?;
+        let v = decode(&out)?;
+        let m = as_map(&v)?;
+        Ok(as_bytes(get(m, 1)?)?.to_vec())
+    }
+
+    fn locator_get(&self, vrf_label: &[u8], include_proof: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+        let body = encode(&Value::Map(vec![
+            (Value::Uint(1), Value::Bytes(vrf_label.to_vec())),
+            (Value::Uint(2), Value::Uint(u64::from(include_proof))),
+        ]))?;
+        let out = self.post("locator-get", &body, None)?;
+        let v = decode(&out)?;
+        let m = as_map(&v)?;
+        Ok((
+            as_bytes(get(m, 1)?)?.to_vec(),
+            as_bytes(get(m, 2)?)?.to_vec(),
+        ))
+    }
+
+    fn locator_publish(&self, record: &[u8], signature: &[u8], proof: &[u8]) -> Result<Vec<u8>> {
+        let body = encode(&Value::Map(vec![
+            (Value::Uint(1), Value::Bytes(record.to_vec())),
+            (Value::Uint(2), Value::Bytes(signature.to_vec())),
+            (Value::Uint(3), Value::Bytes(proof.to_vec())),
+        ]))?;
+        let out = self.post("locator-publish", &body, None)?;
+        let v = decode(&out)?;
+        let m = as_map(&v)?;
+        Ok(as_bytes(get(m, 1)?)?.to_vec())
+    }
+
+    fn push_subscribe(&self, endpoint: &str, keys: &[u8], capability: &[u8]) -> Result<Vec<u8>> {
+        let body = encode(&Value::Map(vec![
+            (Value::Uint(1), Value::Text(endpoint.to_string())),
+            (Value::Uint(2), Value::Bytes(keys.to_vec())),
+        ]))?;
+        let out = self.post("push/subscribe", &body, Some(capability))?;
+        let v = decode(&out)?;
+        let m = as_map(&v)?;
+        Ok(as_bytes(get(m, 1)?)?.to_vec())
     }
 }
 
