@@ -93,7 +93,40 @@ impl Config {
     }
 }
 
-/// This device's identity.
+/// The root authority, derived from the recovery phrase.
+///
+/// The root key is never written to a device store. The client holds it
+/// only while it sets up an account, recovers one, or performs a rare
+/// root-signed action, and then drops it.
+pub struct RootAuthority {
+    key: pamp::crypto::RootSecretKey,
+}
+
+impl RootAuthority {
+    /// Makes a new recovery phrase and derives the root key from it.
+    pub fn generate() -> Result<(Self, String)> {
+        let phrase = pamp::phrase::generate_phrase()?;
+        let key = pamp::phrase::derive_root_key(&phrase)?;
+        Ok((RootAuthority { key }, phrase))
+    }
+
+    /// Derives the root key from an existing recovery phrase.
+    pub fn from_phrase(phrase: &str) -> Result<Self> {
+        Ok(RootAuthority {
+            key: pamp::phrase::derive_root_key(phrase)?,
+        })
+    }
+
+    pub fn public(&self) -> RootPublicKey {
+        self.key.public()
+    }
+
+    fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        pamp::crypto::root_sign(&self.key, msg)
+    }
+}
+
+/// This device's identity. It holds device keys only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Identity {
     /// The 48-octet account id, as hex.
@@ -102,10 +135,9 @@ pub struct Identity {
     pub device_id: String,
     /// The device name.
     pub name: String,
-    /// Root Ed448 seed and ML-KEM seed, as hex. Present only on the
-    /// device that holds the recovery material.
+    /// The root public key, as hex. Verification material only.
     #[serde(default)]
-    pub root_seed: String,
+    pub root_pk: String,
     /// Device Ed448 and ML-DSA seeds, as hex.
     #[serde(default)]
     pub device_sig_seed: String,
@@ -121,16 +153,16 @@ pub struct Identity {
 }
 
 impl Identity {
-    fn generate(name: &str) -> Result<Self> {
+    /// Makes a device identity under an existing root public key.
+    fn enroll(name: &str, root_pk: &RootPublicKey) -> Result<Self> {
         use pamp::crypto as c;
-        let (root_sk, root_pk) = c::root_keygen()?;
         let (sig_sk, sig_pk) = c::device_sig_keygen()?;
         let (kem_sk, kem_pk) = c::kem_keygen()?;
         Ok(Identity {
-            account_id: hex_encode(&c::account_id(&root_pk)?),
+            account_id: hex_encode(&c::account_id(root_pk)?),
             device_id: hex_encode(&c::device_id(&sig_pk, &kem_pk)?),
             name: name.to_string(),
-            root_seed: hex_encode(&root_sk.to_seed()),
+            root_pk: hex_encode(&root_pk.to_bytes()),
             device_sig_seed: hex_encode(&sig_sk.to_seed()),
             device_kem_seed: hex_encode(&kem_sk.to_seed()),
             device_sig_pk: hex_encode(&sig_pk.to_bytes()),
@@ -139,17 +171,13 @@ impl Identity {
     }
 
     fn has_keys(&self) -> bool {
-        !self.device_sig_seed.is_empty() && !self.device_kem_seed.is_empty()
-    }
-
-    pub fn root_secret(&self) -> Result<pamp::crypto::RootSecretKey> {
-        Ok(pamp::crypto::RootSecretKey::from_seed(&hex_decode(
-            &self.root_seed,
-        )?)?)
+        !self.device_sig_seed.is_empty()
+            && !self.device_kem_seed.is_empty()
+            && !self.root_pk.is_empty()
     }
 
     pub fn root_public(&self) -> Result<RootPublicKey> {
-        Ok(self.root_secret()?.public())
+        Ok(RootPublicKey::from_bytes(&hex_decode(&self.root_pk)?)?)
     }
 
     pub fn device_sig_secret(&self) -> Result<pamp::crypto::DeviceSigSecretKey> {
@@ -281,10 +309,19 @@ pub struct Client {
 }
 
 impl Client {
-    /// Creates a new identity and an empty store.
-    pub fn create(config: Config) -> Result<Self> {
+    /// Sets up a new account: makes a recovery phrase, derives the root
+    /// key, and enrols this device. The phrase is shown once and never
+    /// stored. The caller drops the authority after setup.
+    pub fn setup(config: Config) -> Result<(Self, String)> {
+        let (authority, phrase) = RootAuthority::generate()?;
+        let client = Client::join(config, &authority)?;
+        Ok((client, phrase))
+    }
+
+    /// Enrols this device under an existing root authority.
+    pub fn join(config: Config, authority: &RootAuthority) -> Result<Self> {
         let client = Client {
-            identity: Identity::generate(&config.device_name)?,
+            identity: Identity::enroll(&config.device_name, &authority.public())?,
             config,
             sessions: BTreeMap::new(),
             outbox: Vec::new(),
@@ -297,12 +334,20 @@ impl Client {
         Ok(client)
     }
 
+    /// Recovers an account from its recovery phrase and enrols this
+    /// device. The authority is returned for the caller to use and drop.
+    pub fn recover(config: Config, phrase: &str) -> Result<(Self, RootAuthority)> {
+        let authority = RootAuthority::from_phrase(phrase)?;
+        let client = Client::join(config, &authority)?;
+        Ok((client, authority))
+    }
+
     /// Loads a client from `config.storage/client.json`.
     pub fn load(config: Config) -> Result<Self> {
         let path = state_path(&config.storage);
         let raw = fs::read_to_string(&path)?;
         let state: State = serde_json::from_str(&raw)?;
-        let mut client = Client {
+        let client = Client {
             config,
             identity: state.identity,
             sessions: state.sessions,
@@ -313,18 +358,22 @@ impl Client {
             messages: state.messages,
         };
         if !client.identity.has_keys() {
-            client.identity = Identity::generate(&client.identity.name.clone())?;
-            client.save()?;
+            return Err(Error::Crypto(
+                "identity is incomplete; enrol the device or recover it from the phrase".into(),
+            ));
         }
         Ok(client)
     }
 
-    /// Loads a client, or creates one when the store does not exist.
+    /// Loads a client. A missing store is an error: an account starts with
+    /// setup, join or recover, so that no client quietly makes a root key.
     pub fn open(config: Config) -> Result<Self> {
         if state_path(&config.storage).exists() {
             Self::load(config)
         } else {
-            Self::create(config)
+            Err(Error::NotFound(
+                "no client store; call setup, join or recover".into(),
+            ))
         }
     }
 
@@ -672,7 +721,7 @@ impl Client {
     }
 
     /// Builds this device's roster entry, signed by the root key.
-    pub fn roster(&self, version: u64) -> Result<pamp::Roster> {
+    pub fn roster(&self, authority: &RootAuthority, version: u64) -> Result<pamp::Roster> {
         let now = now_secs();
         let sig_pk = self.identity.device_sig_public()?;
         let kem_pk = self.identity.device_kem_public()?;
@@ -694,8 +743,7 @@ impl Client {
             devices: vec![entry],
             root_sig: Vec::new(),
         };
-        let root = self.identity.root_secret()?;
-        roster.root_sig = pamp::crypto::root_sign(&root, &roster.encode()?);
+        roster.root_sig = authority.sign(&roster.encode()?);
         Ok(roster)
     }
 
@@ -722,6 +770,7 @@ impl Client {
     /// (compromised).
     pub fn revoke(
         &self,
+        authority: &RootAuthority,
         device_id: [u8; 16],
         flavour: u64,
         roster_version: u64,
@@ -734,8 +783,7 @@ impl Client {
             sig: Vec::new(),
             remote_wipe: flavour == 2,
         };
-        let root = self.identity.root_secret()?;
-        rev.sig = pamp::crypto::root_sign(&root, &rev.encode()?);
+        rev.sig = authority.sign(&rev.encode()?);
         Ok(rev)
     }
 
@@ -748,15 +796,18 @@ impl Client {
     }
 
     /// Signs a succession statement to a new account.
-    pub fn succession(&self, new_account: &AccountId) -> Result<pamp::SuccessionStatement> {
+    pub fn succession(
+        &self,
+        authority: &RootAuthority,
+        new_account: &AccountId,
+    ) -> Result<pamp::SuccessionStatement> {
         let mut st = pamp::SuccessionStatement {
             old_account: self.identity.account_bytes()?,
             new_account: *new_account,
             sig: Vec::new(),
             issued_at: now_secs(),
         };
-        let root = self.identity.root_secret()?;
-        st.sig = pamp::crypto::root_sign(&root, &st.encode()?);
+        st.sig = authority.sign(&st.encode()?);
         Ok(st)
     }
 
@@ -780,7 +831,12 @@ impl Client {
     }
 
     /// Builds this device's locator record, signed by the root key.
-    pub fn locator(&self, version: u64, home: pamp::HomeEntry) -> Result<pamp::LocatorRecord> {
+    pub fn locator(
+        &self,
+        authority: &RootAuthority,
+        version: u64,
+        home: pamp::HomeEntry,
+    ) -> Result<pamp::LocatorRecord> {
         use rand::RngCore;
         let kem_pk = self.identity.device_kem_public()?;
         let mut contact_token = [0u8; 32];
@@ -808,8 +864,7 @@ impl Client {
                 witness_sigs: Vec::new(),
             },
         };
-        let root = self.identity.root_secret()?;
-        record.root_sig = pamp::crypto::root_sign(&root, &record.encode()?);
+        record.root_sig = authority.sign(&record.encode()?);
         Ok(record)
     }
 
@@ -1020,8 +1075,8 @@ mod tests {
             std::env::temp_dir().join(format!("stillpost-client-test-{}", std::process::id()));
         let cfg_a = Config::new("http://127.0.0.1", base.join("a"), "a");
         let cfg_b = Config::new("http://127.0.0.1", base.join("b"), "b");
-        let mut a = Client::create(cfg_a).unwrap();
-        let mut b = Client::create(cfg_b).unwrap();
+        let (mut a, _phrase_a) = Client::setup(cfg_a).unwrap();
+        let (mut b, _phrase_b) = Client::setup(cfg_b).unwrap();
         let a_id = a.identity.account_bytes().unwrap();
         let b_id = b.identity.account_bytes().unwrap();
         let b_kem = b.identity.device_kem_public().unwrap();

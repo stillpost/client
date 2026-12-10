@@ -15,7 +15,7 @@ pub mod qr;
 pub mod sframe;
 pub mod transport;
 
-pub use client::{Client, Config, Contact, Identity, Session};
+pub use client::{Client, Config, Contact, Identity, RootAuthority, Session};
 pub use transport::{DepositAck, FetchResponse, FetchedEnvelope, HttpTransport, Transport};
 
 /// The crate version.

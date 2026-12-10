@@ -79,20 +79,23 @@ impl Transport for Mock {
 fn roster_locator_backup_sync_and_search() {
     let base =
         std::env::temp_dir().join(format!("stillpost-client-features-{}", std::process::id()));
-    let mut alice =
-        Client::create(Config::new("http://relay", base.join("alice"), "alice")).unwrap();
-    let mut bob = Client::create(Config::new("http://relay", base.join("bob"), "bob")).unwrap();
+    let (mut alice, alice_phrase) =
+        Client::setup(Config::new("http://relay", base.join("alice"), "alice")).unwrap();
+    let (mut bob, _bob_phrase) =
+        Client::setup(Config::new("http://relay", base.join("bob"), "bob")).unwrap();
     let alice_id = alice.account_id().unwrap();
     let bob_id = bob.account_id().unwrap();
+    let authority = stillpost_client::RootAuthority::from_phrase(&alice_phrase).unwrap();
 
     let root = alice.identity.root_public().unwrap();
-    let roster = alice.roster(1).unwrap();
+    assert_eq!(root.to_bytes(), authority.public().to_bytes());
+    let roster = alice.roster(&authority, 1).unwrap();
     Client::verify_roster(&roster, &root).unwrap();
     let rev = alice
-        .revoke(bob.identity.device_bytes().unwrap(), 1, 2)
+        .revoke(&authority, bob.identity.device_bytes().unwrap(), 1, 2)
         .unwrap();
     Client::verify_revocation(&rev, &root).unwrap();
-    let st = alice.succession(&bob_id).unwrap();
+    let st = alice.succession(&authority, &bob_id).unwrap();
     Client::verify_succession(&st, &root).unwrap();
 
     let home = stillpost_client::protocol::HomeEntry {
@@ -100,7 +103,7 @@ fn roster_locator_backup_sync_and_search() {
         home_pk: vec![1; 32],
         bearer_profile: 1,
     };
-    let locator = alice.locator(1, home).unwrap();
+    let locator = alice.locator(&authority, 1, home).unwrap();
     let mut unsigned = locator.clone();
     unsigned.root_sig.clear();
     stillpost_client::protocol::crypto::root_verify(
@@ -111,8 +114,8 @@ fn roster_locator_backup_sync_and_search() {
     .unwrap();
 
     let backup = alice.backup("a strong password").unwrap();
-    let mut restored =
-        Client::create(Config::new("http://relay", base.join("restored"), "r")).unwrap();
+    let (mut restored, _phrase) =
+        Client::setup(Config::new("http://relay", base.join("restored"), "r")).unwrap();
     restored.restore(&backup, "a strong password").unwrap();
     assert_eq!(restored.identity.account_id, alice.identity.account_id);
 
@@ -137,9 +140,10 @@ fn roster_locator_backup_sync_and_search() {
 #[test]
 fn send_and_receive_over_a_relay() {
     let base = std::env::temp_dir().join(format!("stillpost-client-send-{}", std::process::id()));
-    let mut alice =
-        Client::create(Config::new("http://relay", base.join("alice"), "alice")).unwrap();
-    let mut bob = Client::create(Config::new("http://relay", base.join("bob"), "bob")).unwrap();
+    let (mut alice, _phrase_a) =
+        Client::setup(Config::new("http://relay", base.join("alice"), "alice")).unwrap();
+    let (mut bob, _phrase_b) =
+        Client::setup(Config::new("http://relay", base.join("bob"), "bob")).unwrap();
     let alice_id = alice.account_id().unwrap();
     let bob_id = bob.account_id().unwrap();
     let intro = [7u8; 64];
@@ -161,5 +165,42 @@ fn send_and_receive_over_a_relay() {
     assert_eq!(got, vec!["hello bob".to_string()]);
     assert!(bob.messages.iter().any(|m| m.content_type == 3));
     assert!(bob.messages.iter().any(|m| m.content_type == 5));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn root_key_is_not_stored_on_devices() {
+    let base = std::env::temp_dir().join(format!("stillpost-client-root-{}", std::process::id()));
+    let dir = base.join("alice");
+    let cfg = Config::new("http://relay", &dir, "alice");
+    let (alice, phrase) = Client::setup(cfg.clone()).unwrap();
+    let raw = std::fs::read_to_string(dir.join("client.json")).unwrap();
+    assert!(!raw.contains("root_seed"));
+    assert!(!raw.contains(&phrase));
+    assert_eq!(raw.matches("root_pk").count(), 1);
+
+    let authority = stillpost_client::RootAuthority::from_phrase(&phrase).unwrap();
+    let bob = Client::join(
+        Config::new("http://relay", base.join("bob"), "bob"),
+        &authority,
+    )
+    .unwrap();
+    assert_eq!(bob.identity.account_id, alice.identity.account_id);
+    assert_ne!(bob.identity.device_id, alice.identity.device_id);
+
+    let (carol, _authority) = Client::recover(
+        Config::new("http://relay", base.join("carol"), "carol"),
+        &phrase,
+    )
+    .unwrap();
+    assert_eq!(carol.identity.account_id, alice.identity.account_id);
+
+    let loaded = Client::load(cfg).unwrap();
+    assert_eq!(loaded.identity.account_id, alice.identity.account_id);
+    assert_eq!(
+        loaded.identity.root_public().unwrap().to_bytes(),
+        authority.public().to_bytes()
+    );
+    assert!(Client::open(Config::new("http://relay", base.join("nobody"), "n")).is_err());
     let _ = std::fs::remove_dir_all(base);
 }

@@ -105,9 +105,11 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
-    fn deposit(&self, req: &DepositRequest, capability: &[u8]) -> Result<DepositAck> {
+    fn deposit(&self, req: &DepositRequest, _capability: &[u8]) -> Result<DepositAck> {
         let body = req.encode()?;
-        let out = self.post("deposit", &body, Some(capability))?;
+        // The deposit capability is part of the request; the header must
+        // carry the same bytes, so take it from the request itself.
+        let out = self.post("deposit", &body, Some(&req.capability))?;
         let v = decode(&out)?;
         let m = as_map(&v)?;
         Ok(DepositAck {

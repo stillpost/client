@@ -19,6 +19,22 @@ push notifications or a macOS menu bar.
 
 The crate is PAMP-only. It does not implement SPT/1 or SPT/1.1.
 
+## Root key and recovery
+
+The root key never lives on a device. `Client::setup` makes a 24-word
+recovery phrase, derives the root key, enrols the device, and returns the
+phrase once. `Client::join` enrols another device under a root authority;
+`Client::recover` derives the root key again from the phrase. A device
+store holds the root public key and the device keys only. Drop the phrase
+and the authority after use, as the devices draft requires.
+
+```rust
+let (client, phrase) = Client::setup(config)?; // show the phrase once
+// ... write it down, then drop it
+let authority = RootAuthority::from_phrase(&phrase)?;
+let roster = client.roster(&authority, 1)?;
+```
+
 ## Layout
 
 ```
