@@ -6,10 +6,12 @@
 pub mod cbor;
 pub mod envelope;
 pub mod error;
+pub mod locator;
 
 pub use cbor::{Value, decode, encode};
 pub use envelope::{Envelope, EnvelopeEntry, EnvelopeFile};
 pub use error::{Error, Result};
+pub use locator::{HomeEntry, KtProof, LocatorRecord};
 
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
