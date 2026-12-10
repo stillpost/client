@@ -9,6 +9,7 @@ pub mod envelope;
 pub mod error;
 pub mod identity;
 pub mod locator;
+pub mod relay;
 pub mod rooms;
 pub mod session;
 pub mod sync;
@@ -19,6 +20,10 @@ pub use envelope::{Envelope, EnvelopeEntry, EnvelopeFile};
 pub use error::{Error, Result};
 pub use identity::{DeviceEntry, IntroKey, OneTimeKem, Revocation, Roster, SuccessionStatement};
 pub use locator::{HomeEntry, KtProof, LocatorRecord};
+pub use relay::{
+    Ack, BearerCapabilities, DeliveryCapability, DepositRequest, FailureReport, FetchRequest,
+    RelayError,
+};
 pub use rooms::{Candidate, ChannelPost, DsTakeover, RoomCommit, RoomCreate};
 pub use session::{HybridKemCt, Rekey, SessionInit};
 pub use sync::{BackupContainer, ConversationEntry, ReadWatermark, SyncBlob, SyncPayload};
