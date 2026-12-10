@@ -1,7 +1,15 @@
-//! PAMP protocol core: types, key schedule, ratchet.
+//! PAMP protocol core: types, key schedule, ratchet, CBOR.
 //!
 //! This crate has no I/O, no async and no networking. It is the part that
 //! can be tested against the test vectors without a runtime.
+
+pub mod cbor;
+pub mod envelope;
+pub mod error;
+
+pub use cbor::{Value, decode, encode};
+pub use envelope::{Envelope, EnvelopeEntry, EnvelopeFile};
+pub use error::{Error, Result};
 
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
