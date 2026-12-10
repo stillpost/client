@@ -18,6 +18,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::transport::{DepositAck, Transport};
+
 /// A client error.
 #[derive(Debug)]
 pub enum Error {
@@ -26,6 +28,7 @@ pub enum Error {
     Pamp(String),
     Crypto(String),
     NotFound(String),
+    Transport(String),
 }
 
 impl std::fmt::Display for Error {
@@ -36,6 +39,7 @@ impl std::fmt::Display for Error {
             Error::Pamp(e) => write!(f, "pamp: {e}"),
             Error::Crypto(e) => write!(f, "crypto: {e}"),
             Error::NotFound(e) => write!(f, "not found: {e}"),
+            Error::Transport(e) => write!(f, "transport: {e}"),
         }
     }
 }
@@ -148,12 +152,23 @@ pub struct OutboxItem {
     pub envelope_hex: String,
 }
 
+/// A contact in the local address book.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Contact {
+    pub account_id: String,
+    pub name: String,
+    pub verified: bool,
+}
+
 /// The client state that is written to disk.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct State {
     identity: Identity,
     sessions: BTreeMap<String, Session>,
     outbox: Vec<OutboxItem>,
+    contacts: BTreeMap<String, Contact>,
+    rooms: BTreeMap<String, String>,
+    channel_posts: Vec<String>,
 }
 
 /// A Stillpost client.
@@ -162,6 +177,9 @@ pub struct Client {
     pub identity: Identity,
     pub sessions: BTreeMap<String, Session>,
     pub outbox: Vec<OutboxItem>,
+    pub contacts: BTreeMap<String, Contact>,
+    pub rooms: BTreeMap<String, String>,
+    pub channel_posts: Vec<String>,
 }
 
 impl Client {
@@ -180,6 +198,9 @@ impl Client {
             config,
             sessions: BTreeMap::new(),
             outbox: Vec::new(),
+            contacts: BTreeMap::new(),
+            rooms: BTreeMap::new(),
+            channel_posts: Vec::new(),
         };
         client.save()?;
         Ok(client)
@@ -195,6 +216,9 @@ impl Client {
             identity: state.identity,
             sessions: state.sessions,
             outbox: state.outbox,
+            contacts: state.contacts,
+            rooms: state.rooms,
+            channel_posts: state.channel_posts,
         })
     }
 
@@ -214,6 +238,9 @@ impl Client {
             identity: self.identity.clone(),
             sessions: self.sessions.clone(),
             outbox: self.outbox.clone(),
+            contacts: self.contacts.clone(),
+            rooms: self.rooms.clone(),
+            channel_posts: self.channel_posts.clone(),
         };
         let raw = serde_json::to_string_pretty(&state)?;
         fs::write(state_path(&self.config.storage), raw)?;
@@ -326,10 +353,120 @@ impl Client {
         }
     }
 
-    /// The local sync payload for a set of conversations.
+    /// This device's account id.
+    pub fn account_id(&self) -> Result<AccountId> {
+        self.identity.account_bytes()
+    }
+
+    /// Adds or replaces a contact.
+    pub fn add_contact(&mut self, contact: Contact) -> Result<()> {
+        self.contacts.insert(contact.account_id.clone(), contact);
+        self.save()
+    }
+
+    /// The local address book.
+    pub fn contacts(&self) -> &BTreeMap<String, Contact> {
+        &self.contacts
+    }
+
+    /// Seals one text message and deposits it at the relay.
+    pub fn send_text(
+        &mut self,
+        peer: &AccountId,
+        text: &str,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<DepositAck> {
+        let content = pamp::Content {
+            content_type: 1,
+            payload: text.as_bytes().to_vec(),
+            ttl_seconds: 0,
+            thread_id: 0,
+            parent_id: 0,
+        };
+        let body = content.encode()?;
+        self.seal(peer, &body)?;
+        let item = self
+            .outbox
+            .last()
+            .cloned()
+            .ok_or_else(|| Error::NotFound("outbox".into()))?;
+        let req = self.deposit_request(&item)?;
+        let ack = transport.deposit(&req, capability)?;
+        self.outbox.pop();
+        self.save()?;
+        Ok(ack)
+    }
+
+    /// Fetches, opens, and acknowledges every message from a peer.
+    pub fn receive_from(
+        &mut self,
+        peer: &AccountId,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<Vec<String>> {
+        let me = self.identity.account_bytes()?;
+        let req = self.fetch_request(&me, 0);
+        let resp = transport.fetch(&req, capability)?;
+        let mut out = Vec::new();
+        for fetched in resp.envelopes {
+            let plain = self.open_envelope(peer, &fetched.envelope)?;
+            if let Ok(content) = pamp::Content::decode(&plain) {
+                if content.content_type == 1 {
+                    if let Ok(text) = String::from_utf8(content.payload) {
+                        out.push(text);
+                    }
+                }
+            }
+            transport.ack(&fetched.envelope.mailbox_token, capability, fetched.seq)?;
+        }
+        Ok(out)
+    }
+
+    /// Stores a room the client created or joined.
+    pub fn create_room(&mut self, room: &pamp::RoomCreate) -> Result<()> {
+        self.rooms
+            .insert(hex_encode(&room.room_id), hex_encode(&room.encode()?));
+        self.save()
+    }
+
+    /// Loads a stored room.
+    pub fn room(&self, room_id: &[u8; 32]) -> Result<pamp::RoomCreate> {
+        let raw = self
+            .rooms
+            .get(&hex_encode(room_id))
+            .ok_or_else(|| Error::NotFound("room".into()))?;
+        Ok(pamp::RoomCreate::decode(&hex_decode(raw)?)?)
+    }
+
+    /// Stores a channel post.
+    pub fn post_channel(&mut self, post: &pamp::ChannelPost) -> Result<()> {
+        self.channel_posts.push(hex_encode(&post.encode()?));
+        self.save()
+    }
+
+    /// The local sync payload, derived from the address book.
     pub fn sync_payload(&self) -> pamp::SyncPayload {
+        let conversations = self
+            .contacts
+            .values()
+            .filter_map(|c| {
+                let account = hex_decode(&c.account_id).ok()?;
+                let mut h = Sha256::new();
+                h.update(b"pamp/conversation/1");
+                h.update(&account);
+                let mut conversation_id = [0u8; 32];
+                conversation_id.copy_from_slice(&h.finalize());
+                Some(pamp::ConversationEntry {
+                    conversation_id,
+                    archived: false,
+                    pinned: false,
+                    last_read: 0,
+                })
+            })
+            .collect();
         pamp::SyncPayload {
-            conversations: Vec::new(),
+            conversations,
             watermarks: Vec::new(),
             settings: Vec::new(),
         }

@@ -22,11 +22,13 @@ The crate is PAMP-only. It does not implement SPT/1 or SPT/1.1.
 ## Layout
 
 ```
-src/client.rs   client runtime: identity, sessions, storage, relay
-src/call.rs     call engine (WebRTC, Opus, SFrame)
-src/sframe.rs   SFrame media encryption
-src/qr.rs       mark-stamped QR renderer
-src/ffi.rs      C ABI for native front ends
+src/client.rs      client runtime: identity, sessions, contacts, rooms
+src/transport.rs   relay over HTTPS (deposit, fetch, ack, prekeys)
+src/attachment.rs  chunked AES-256-GCM attachments
+src/call.rs        call engine (WebRTC, Opus, SFrame)
+src/sframe.rs      SFrame media encryption
+src/qr.rs          mark-stamped QR renderer
+src/ffi.rs         C ABI for native front ends
 ```
 
 ## Build

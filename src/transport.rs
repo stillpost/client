@@ -1,0 +1,199 @@
+//! Relay transport for PAMP over HTTPS.
+//!
+//! Every operation is a POST to `/pamp/v1/<op>` with deterministic CBOR
+//! bodies (draft-stillpost-pamp-https). The transport is blocking and
+//! keeps no state; the client owns the session and the outbox.
+
+use std::io::Read;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use pamp::cbor::{Value, decode, encode};
+use pamp::{DepositRequest, Envelope, FetchRequest};
+
+use crate::client::{Error, Result};
+
+/// A deposit acknowledgement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepositAck {
+    pub seq: u64,
+    pub sig: Vec<u8>,
+}
+
+/// One envelope returned by a fetch, with its server sequence number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedEnvelope {
+    pub seq: u64,
+    pub envelope: Envelope,
+}
+
+/// A fetch response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchResponse {
+    pub envelopes: Vec<FetchedEnvelope>,
+    pub next_cursor: u64,
+}
+
+/// The relay operations a client needs.
+pub trait Transport {
+    fn deposit(&self, req: &DepositRequest, capability: &[u8]) -> Result<DepositAck>;
+    fn fetch(&self, req: &FetchRequest, capability: &[u8]) -> Result<FetchResponse>;
+    fn ack(&self, token: &[u8; 32], capability: &[u8], seq: u64) -> Result<()>;
+    fn prekey_count(&self, capability: &[u8]) -> Result<u64>;
+    fn mailbox_delete(&self, token: &[u8; 32], capability: &[u8]) -> Result<()>;
+}
+
+/// A PAMP relay over HTTPS.
+pub struct HttpTransport {
+    base: String,
+    agent: ureq::Agent,
+}
+
+impl HttpTransport {
+    pub fn new(base: impl Into<String>) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build();
+        HttpTransport {
+            base: base.into().trim_end_matches('/').to_string(),
+            agent,
+        }
+    }
+
+    fn post(&self, op: &str, body: &[u8], capability: Option<&[u8]>) -> Result<Vec<u8>> {
+        let url = format!("{}/pamp/v1/{}", self.base, op);
+        let mut req = self
+            .agent
+            .post(&url)
+            .set("Content-Type", "application/cbor")
+            .set("Accept", "application/cbor")
+            .set("X-Pamp-Client-Edition", "0");
+        if let Some(cap) = capability {
+            req = req.set(
+                "Authorization",
+                &format!("PAMP {}", URL_SAFE_NO_PAD.encode(cap)),
+            );
+        }
+        let resp = req
+            .send_bytes(body)
+            .map_err(|e| Error::Transport(e.to_string()))?;
+        let status = resp.status();
+        if !(200..300).contains(&status) {
+            return Err(Error::Transport(format!("relay: HTTP {status}")));
+        }
+        let mut out = Vec::new();
+        resp.into_reader().read_to_end(&mut out)?;
+        Ok(out)
+    }
+}
+
+impl Transport for HttpTransport {
+    fn deposit(&self, req: &DepositRequest, capability: &[u8]) -> Result<DepositAck> {
+        let body = req.encode()?;
+        let out = self.post("deposit", &body, Some(capability))?;
+        let v = decode(&out)?;
+        let m = as_map(&v)?;
+        Ok(DepositAck {
+            seq: as_uint(get(m, 1)?)?,
+            sig: as_bytes(get(m, 2)?)?.to_vec(),
+        })
+    }
+
+    fn fetch(&self, req: &FetchRequest, capability: &[u8]) -> Result<FetchResponse> {
+        let body = req.encode()?;
+        let out = self.post("fetch", &body, Some(capability))?;
+        let v = decode(&out)?;
+        let m = as_map(&v)?;
+        let arr = as_array(get(m, 1)?)?;
+        let mut envelopes = Vec::new();
+        for e in arr {
+            let em = as_map(e)?;
+            // Either {1: seq, 2: envelope} or a bare envelope.
+            if let Ok(envv) = get(em, 2) {
+                if matches!(envv, Value::Map(_)) {
+                    envelopes.push(FetchedEnvelope {
+                        seq: as_uint(get(em, 1)?)?,
+                        envelope: Envelope::from_value(envv)?,
+                    });
+                    continue;
+                }
+            }
+            let seq = get(em, 5).ok().and_then(|v| as_uint(v).ok()).unwrap_or(0);
+            envelopes.push(FetchedEnvelope {
+                seq,
+                envelope: Envelope::from_value(e)?,
+            });
+        }
+        let next_cursor = get(m, 2).ok().and_then(|v| as_uint(v).ok()).unwrap_or(0);
+        Ok(FetchResponse {
+            envelopes,
+            next_cursor,
+        })
+    }
+
+    fn ack(&self, token: &[u8; 32], capability: &[u8], seq: u64) -> Result<()> {
+        let body = encode(&Value::Map(vec![
+            (Value::Uint(1), Value::Bytes(token.to_vec())),
+            (Value::Uint(2), Value::Bytes(capability.to_vec())),
+            (Value::Uint(3), Value::Uint(seq)),
+        ]))?;
+        self.post("ack", &body, Some(capability))?;
+        Ok(())
+    }
+
+    fn prekey_count(&self, capability: &[u8]) -> Result<u64> {
+        let body = encode(&Value::Map(vec![(
+            Value::Uint(1),
+            Value::Bytes(capability.to_vec()),
+        )]))?;
+        let out = self.post("prekey-count", &body, Some(capability))?;
+        let v = decode(&out)?;
+        let m = as_map(&v)?;
+        Ok(as_uint(get(m, 1)?)?)
+    }
+
+    fn mailbox_delete(&self, token: &[u8; 32], capability: &[u8]) -> Result<()> {
+        let body = encode(&Value::Map(vec![
+            (Value::Uint(1), Value::Bytes(capability.to_vec())),
+            (Value::Uint(2), Value::Bytes(token.to_vec())),
+        ]))?;
+        self.post("mailbox-delete", &body, Some(capability))?;
+        Ok(())
+    }
+}
+
+fn get(m: &[(Value, Value)], k: u64) -> Result<&Value> {
+    m.iter()
+        .find(|(kk, _)| *kk == Value::Uint(k))
+        .map(|(_, vv)| vv)
+        .ok_or_else(|| Error::Transport(format!("relay: missing field {k}")))
+}
+
+fn as_map(v: &Value) -> Result<&[(Value, Value)]> {
+    match v {
+        Value::Map(m) => Ok(m),
+        _ => Err(Error::Transport("relay: expected a map".into())),
+    }
+}
+
+fn as_uint(v: &Value) -> Result<u64> {
+    match v {
+        Value::Uint(n) => Ok(*n),
+        _ => Err(Error::Transport("relay: expected a uint".into())),
+    }
+}
+
+fn as_bytes(v: &Value) -> Result<&[u8]> {
+    match v {
+        Value::Bytes(b) => Ok(b),
+        _ => Err(Error::Transport("relay: expected bytes".into())),
+    }
+}
+
+fn as_array(v: &Value) -> Result<&[Value]> {
+    match v {
+        Value::Array(a) => Ok(a),
+        _ => Err(Error::Transport("relay: expected an array".into())),
+    }
+}

@@ -7,15 +7,18 @@
 
 pub use pamp as protocol;
 
+pub mod attachment;
 pub mod call;
 pub mod client;
 pub mod ffi;
 pub mod qr;
 pub mod sframe;
+pub mod transport;
+
+pub use client::{Client, Config, Contact, Identity, Session};
+pub use transport::{DepositAck, FetchResponse, FetchedEnvelope, HttpTransport, Transport};
 
 /// The crate version.
-pub use client::{Client, Config, Identity, Session};
-
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
