@@ -10,7 +10,7 @@ interoperate with it. The protocol specification lives in
 ## Layout
 
 ```
-crates/pamp-protocol/   no-I/O, no-async protocol core (types, key schedule, ratchet)
+crates/pamp/            no-I/O, no-async protocol core (types, key schedule, ratchet)
 crates/pamp-client/      client library (storage, sync, device management)
 tui/                    terminal client (ratatui)
 ```

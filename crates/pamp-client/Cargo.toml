@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "PAMP client library: storage, sync, device management. Depends on pamp-protocol."
+description = "PAMP client library: storage, sync, device management. Depends on pamp."
 
 [dependencies]
-pamp-protocol.workspace = true
+pamp.workspace = true
 getrandom.workspace = true
