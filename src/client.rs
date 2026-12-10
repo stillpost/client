@@ -718,6 +718,59 @@ impl Client {
         transport.locator_resolve(contact_token)
     }
 
+    /// Signs a device revocation. `flavour` is 1 (retired) or 2
+    /// (compromised).
+    pub fn revoke(
+        &self,
+        device_id: [u8; 16],
+        flavour: u64,
+        roster_version: u64,
+    ) -> Result<pamp::Revocation> {
+        let mut rev = pamp::Revocation {
+            account_id: self.identity.account_bytes()?,
+            device_id,
+            flavour,
+            roster_version,
+            sig: Vec::new(),
+            remote_wipe: flavour == 2,
+        };
+        let root = self.identity.root_secret()?;
+        rev.sig = pamp::crypto::root_sign(&root, &rev.encode()?);
+        Ok(rev)
+    }
+
+    /// Verifies a revocation against an account root public key.
+    pub fn verify_revocation(rev: &pamp::Revocation, root: &RootPublicKey) -> Result<()> {
+        let mut unsigned = rev.clone();
+        unsigned.sig.clear();
+        pamp::crypto::root_verify(root, &unsigned.encode()?, &rev.sig)
+            .map_err(|e| Error::Crypto(e.to_string()))
+    }
+
+    /// Signs a succession statement to a new account.
+    pub fn succession(&self, new_account: &AccountId) -> Result<pamp::SuccessionStatement> {
+        let mut st = pamp::SuccessionStatement {
+            old_account: self.identity.account_bytes()?,
+            new_account: *new_account,
+            sig: Vec::new(),
+            issued_at: now_secs(),
+        };
+        let root = self.identity.root_secret()?;
+        st.sig = pamp::crypto::root_sign(&root, &st.encode()?);
+        Ok(st)
+    }
+
+    /// Verifies a succession statement against the old account root key.
+    pub fn verify_succession(
+        st: &pamp::SuccessionStatement,
+        old_root: &RootPublicKey,
+    ) -> Result<()> {
+        let mut unsigned = st.clone();
+        unsigned.sig.clear();
+        pamp::crypto::root_verify(old_root, &unsigned.encode()?, &st.sig)
+            .map_err(|e| Error::Crypto(e.to_string()))
+    }
+
     /// Verifies a roster against an account root public key.
     pub fn verify_roster(roster: &pamp::Roster, root: &RootPublicKey) -> Result<()> {
         let mut unsigned = roster.clone();

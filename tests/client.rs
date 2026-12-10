@@ -88,6 +88,12 @@ fn roster_locator_backup_sync_and_search() {
     let root = alice.identity.root_public().unwrap();
     let roster = alice.roster(1).unwrap();
     Client::verify_roster(&roster, &root).unwrap();
+    let rev = alice
+        .revoke(bob.identity.device_bytes().unwrap(), 1, 2)
+        .unwrap();
+    Client::verify_revocation(&rev, &root).unwrap();
+    let st = alice.succession(&bob_id).unwrap();
+    Client::verify_succession(&st, &root).unwrap();
 
     let home = stillpost_client::protocol::HomeEntry {
         url: "https://relay.example".into(),
