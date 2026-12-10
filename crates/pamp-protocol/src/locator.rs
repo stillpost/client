@@ -1,5 +1,8 @@
 //! Locator record CBOR types (cddl/locator.cddl).
 
+use crate::HybridKemPk;
+use crate::IntroKey;
+use crate::OneTimeKem;
 use crate::cbor::{Value, decode, encode};
 use crate::{Error, Result};
 
@@ -78,7 +81,7 @@ pub struct LocatorRecord {
     pub version: u64,
     pub devices: Vec<[u8; 16]>,
     pub homes: Vec<HomeEntry>,
-    pub intro_key: Vec<u8>,
+    pub intro_key: IntroKey,
     pub contact_token: [u8; 32],
     pub issued_at: u64,
     pub root_sig: Vec<u8>,
@@ -99,7 +102,7 @@ impl LocatorRecord {
             (Value::Uint(2), Value::Uint(self.version)),
             (Value::Uint(3), devices),
             (Value::Uint(4), homes),
-            (Value::Uint(5), Value::Bytes(self.intro_key.clone())),
+            (Value::Uint(5), self.intro_key.to_value()),
             (Value::Uint(6), Value::Bytes(self.contact_token.to_vec())),
             (Value::Uint(7), Value::Uint(self.issued_at)),
             (Value::Uint(8), Value::Bytes(self.root_sig.clone())),
@@ -141,7 +144,7 @@ impl LocatorRecord {
             version: as_uint(get(m, 2)?)?,
             devices,
             homes,
-            intro_key: as_bytes(get(m, 5)?)?.to_vec(),
+            intro_key: IntroKey::from_value(get(m, 5)?)?,
             contact_token,
             issued_at: as_uint(get(m, 7)?)?,
             root_sig: as_bytes(get(m, 8)?)?.to_vec(),
@@ -216,7 +219,19 @@ mod tests {
                 home_pk: vec![0x33; 32],
                 bearer_profile: 1,
             }],
-            intro_key: vec![0x44; 1624],
+            intro_key: IntroKey {
+                intro_kem_pk: HybridKemPk {
+                    pk_x: [0x44; 56],
+                    pk_ml: vec![0x44; 1568],
+                },
+                one_time: vec![OneTimeKem {
+                    key_id: 7,
+                    kem_pk: HybridKemPk {
+                        pk_x: [0x55; 56],
+                        pk_ml: vec![0x55; 1568],
+                    },
+                }],
+            },
             contact_token: [0x55; 32],
             issued_at: 1700000000,
             root_sig: vec![0x66; 100],
@@ -244,7 +259,19 @@ mod tests {
                 home_pk: vec![0x33; 32],
                 bearer_profile: 1,
             }],
-            intro_key: vec![0x44; 1624],
+            intro_key: IntroKey {
+                intro_kem_pk: HybridKemPk {
+                    pk_x: [0x44; 56],
+                    pk_ml: vec![0x44; 1568],
+                },
+                one_time: vec![OneTimeKem {
+                    key_id: 7,
+                    kem_pk: HybridKemPk {
+                        pk_x: [0x55; 56],
+                        pk_ml: vec![0x55; 1568],
+                    },
+                }],
+            },
             contact_token: [0x55; 32],
             issued_at: 1700000000,
             root_sig: vec![0x66; 100],

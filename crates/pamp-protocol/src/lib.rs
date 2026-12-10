@@ -25,7 +25,7 @@ pub use relay::{
     RelayError,
 };
 pub use rooms::{Candidate, ChannelPost, DsTakeover, RoomCommit, RoomCreate};
-pub use session::{HybridKemCt, Rekey, SessionInit};
+pub use session::{HybridKemCt, HybridKemPk, Rekey, SessionInit};
 pub use sync::{BackupContainer, ConversationEntry, ReadWatermark, SyncBlob, SyncPayload};
 
 use hkdf::Hkdf;

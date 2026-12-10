@@ -1,5 +1,6 @@
 //! Identity, roster, revocation and succession CBOR types (cddl/identity.cddl).
 
+use crate::HybridKemPk;
 use crate::cbor::{Value, decode, encode};
 use crate::{Error, Result};
 
@@ -7,7 +8,7 @@ use crate::{Error, Result};
 pub struct DeviceEntry {
     pub device_id: [u8; 16],
     pub sig_pk: Vec<u8>, // hybrid-sig-pk 2649
-    pub kem_pk: Vec<u8>, // hybrid-kem-pk 1624
+    pub kem_pk: HybridKemPk,
     pub lease_start: u64,
     pub lease_end: u64,
     pub role: u64,   // 1 primary, 2 secondary
@@ -19,7 +20,7 @@ impl DeviceEntry {
         Value::Map(vec![
             (Value::Uint(1), Value::Bytes(self.device_id.to_vec())),
             (Value::Uint(2), Value::Bytes(self.sig_pk.clone())),
-            (Value::Uint(3), Value::Bytes(self.kem_pk.clone())),
+            (Value::Uint(3), self.kem_pk.to_value()),
             (Value::Uint(4), Value::Uint(self.lease_start)),
             (Value::Uint(5), Value::Uint(self.lease_end)),
             (Value::Uint(6), Value::Uint(self.role)),
@@ -37,7 +38,7 @@ impl DeviceEntry {
         Ok(DeviceEntry {
             device_id,
             sig_pk: as_bytes(get(m, 2)?)?.to_vec(),
-            kem_pk: as_bytes(get(m, 3)?)?.to_vec(),
+            kem_pk: HybridKemPk::from_value(get(m, 3)?)?,
             lease_start: as_uint(get(m, 4)?)?,
             lease_end: as_uint(get(m, 5)?)?,
             role: as_uint(get(m, 6)?)?,
@@ -97,35 +98,35 @@ impl Roster {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OneTimeKem {
     pub key_id: u64,
-    pub kem_pk: Vec<u8>, // hybrid-kem-pk
+    pub kem_pk: HybridKemPk,
 }
 
 impl OneTimeKem {
     pub fn to_value(&self) -> Value {
         Value::Map(vec![
             (Value::Uint(1), Value::Uint(self.key_id)),
-            (Value::Uint(2), Value::Bytes(self.kem_pk.clone())),
+            (Value::Uint(2), self.kem_pk.to_value()),
         ])
     }
     pub fn from_value(v: &Value) -> Result<Self> {
         let m = as_map(v)?;
         Ok(OneTimeKem {
             key_id: as_uint(get(m, 1)?)?,
-            kem_pk: as_bytes(get(m, 2)?)?.to_vec(),
+            kem_pk: HybridKemPk::from_value(get(m, 2)?)?,
         })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntroKey {
-    pub intro_kem_pk: Vec<u8>, // hybrid-kem-pk
+    pub intro_kem_pk: HybridKemPk,
     pub one_time: Vec<OneTimeKem>,
 }
 
 impl IntroKey {
     pub fn to_value(&self) -> Value {
         Value::Map(vec![
-            (Value::Uint(1), Value::Bytes(self.intro_kem_pk.clone())),
+            (Value::Uint(1), self.intro_kem_pk.to_value()),
             (
                 Value::Uint(2),
                 Value::Array(self.one_time.iter().map(|o| o.to_value()).collect()),
@@ -140,7 +141,7 @@ impl IntroKey {
             one_time.push(OneTimeKem::from_value(o)?);
         }
         Ok(IntroKey {
-            intro_kem_pk: as_bytes(get(m, 1)?)?.to_vec(),
+            intro_kem_pk: HybridKemPk::from_value(get(m, 1)?)?,
             one_time,
         })
     }
@@ -288,7 +289,10 @@ mod tests {
             devices: vec![DeviceEntry {
                 device_id: [0x22; 16],
                 sig_pk: vec![0x33; 64],
-                kem_pk: vec![0x44; 64],
+                kem_pk: HybridKemPk {
+                    pk_x: [0x44; 56],
+                    pk_ml: vec![0x44; 1568],
+                },
                 lease_start: 100,
                 lease_end: 200,
                 role: 1,
@@ -332,10 +336,16 @@ mod tests {
     #[test]
     fn intro_key_roundtrip() {
         let ik = IntroKey {
-            intro_kem_pk: vec![0x44; 64],
+            intro_kem_pk: HybridKemPk {
+                pk_x: [0x44; 56],
+                pk_ml: vec![0x44; 1568],
+            },
             one_time: vec![OneTimeKem {
                 key_id: 7,
-                kem_pk: vec![0x55; 64],
+                kem_pk: HybridKemPk {
+                    pk_x: [0x55; 56],
+                    pk_ml: vec![0x55; 1568],
+                },
             }],
         };
         let v = ik.to_value();

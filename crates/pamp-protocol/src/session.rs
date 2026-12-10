@@ -32,6 +32,40 @@ impl HybridKemCt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HybridKemPk {
+    pub pk_x: [u8; 56],
+    pub pk_ml: Vec<u8>, // 1568
+}
+
+impl HybridKemPk {
+    pub fn to_value(&self) -> Value {
+        Value::Map(vec![
+            (Value::Uint(1), Value::Bytes(self.pk_x.to_vec())),
+            (Value::Uint(2), Value::Bytes(self.pk_ml.clone())),
+        ])
+    }
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let m = as_map(v)?;
+        let x = as_bytes(get(m, 1)?)?;
+        if x.len() != 56 {
+            return Err(Error::new("pk_x size"));
+        }
+        let mut pk_x = [0u8; 56];
+        pk_x.copy_from_slice(x);
+        Ok(HybridKemPk {
+            pk_x,
+            pk_ml: as_bytes(get(m, 2)?)?.to_vec(),
+        })
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        encode(&self.to_value())
+    }
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        Self::from_value(&decode(data)?)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInit {
     pub account_id: [u8; 48],
     pub device_id: [u8; 16],
