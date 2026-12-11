@@ -727,6 +727,47 @@ impl Client {
         transport.push_subscribe(endpoint, keys, capability)
     }
 
+    /// Sends one call-control item. `action` is 0 offer, 1 answer, 2 ice
+    /// or 3 hangup. The media stays with the call engine.
+    pub fn send_call(
+        &mut self,
+        peer: &AccountId,
+        action: u64,
+        sdp: &str,
+        candidates: &[Vec<u8>],
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<DepositAck> {
+        let call = pamp::CallControl {
+            action,
+            sdp: sdp.to_string(),
+            candidates: candidates.to_vec(),
+        };
+        let payload = call.encode()?;
+        self.send_content(peer, 15, &payload, transport, capability)
+    }
+
+    /// The call-control items in the local store, oldest first.
+    pub fn call_signals(&self) -> Vec<pamp::CallControl> {
+        self.messages
+            .iter()
+            .filter(|m| m.content_type == 15)
+            .filter_map(|m| pamp::CallControl::decode(&m.payload()).ok())
+            .collect()
+    }
+
+    /// Writes an envelope file (cddl `envelope-file`).
+    pub fn write_envelope_file(path: &Path, file: &pamp::EnvelopeFile) -> Result<()> {
+        fs::write(path, file.encode()?)?;
+        Ok(())
+    }
+
+    /// Reads an envelope file.
+    pub fn read_envelope_file(path: &Path) -> Result<pamp::EnvelopeFile> {
+        let raw = fs::read(path)?;
+        Ok(pamp::EnvelopeFile::decode(&raw)?)
+    }
+
     /// Seals one text message and deposits it at the relay.
     pub fn send_text(
         &mut self,
@@ -1161,5 +1202,28 @@ mod tests {
         assert_eq!(got.content_type, 1);
         assert_eq!(got.payload, b"hello");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn envelope_file_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "stillpost-envelope-file-{}.pamp",
+            std::process::id()
+        ));
+        let file = pamp::EnvelopeFile {
+            version: 1,
+            entries: vec![pamp::EnvelopeEntry {
+                mailbox_token: [0x11; 32],
+                size_class: 0,
+                time_class: 0,
+                body: vec![0xaa; 4],
+                nonce: [0x22; 16],
+            }],
+            signature: Vec::new(),
+        };
+        Client::write_envelope_file(&path, &file).unwrap();
+        let read = Client::read_envelope_file(&path).unwrap();
+        assert_eq!(read, file);
+        let _ = std::fs::remove_file(path);
     }
 }
