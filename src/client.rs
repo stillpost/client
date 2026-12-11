@@ -1075,6 +1075,7 @@ impl Client {
         rand::rngs::OsRng.fill_bytes(&mut contact_token);
         let roster = self.roster(authority, version)?;
         let mut record = pamp::LocatorRecord {
+            effective_time: None,
             account_id: self.identity.account_bytes()?,
             version,
             devices: vec![self.identity.device_bytes()?],
@@ -1226,16 +1227,7 @@ impl Client {
 /// deterministically encoded. The relay computes the same bytes; the two
 /// test suites cross-check the implementations byte for byte.
 pub fn ack_input(home_id: &[u8; 32], seq: u64, envelope: &[u8], bucket: u64) -> Vec<u8> {
-    use pamp::cbor::{Value, encode};
-    let hash = Sha512::digest(envelope);
-    let input = Value::Map(vec![
-        (Value::Uint(1), Value::Text("pamp/ack/1".into())),
-        (Value::Uint(2), Value::Uint(seq)),
-        (Value::Uint(3), Value::Bytes(hash[..32].to_vec())),
-        (Value::Uint(4), Value::Bytes(home_id.to_vec())),
-        (Value::Uint(5), Value::Uint(bucket)),
-    ]);
-    encode(&input).expect("ack input encodes")
+    pamp::ack_input(home_id, seq, envelope, bucket).expect("ack input encodes")
 }
 
 fn now_secs() -> u64 {
