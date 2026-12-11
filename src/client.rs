@@ -447,8 +447,25 @@ impl Client {
         self.open_session(peer, &ss, psk)
     }
 
-    /// Seals one message for a peer and queues its envelope.
+    /// Seals one text message for a peer and queues its envelope.
     pub fn seal(&mut self, peer: &AccountId, plaintext: &[u8]) -> Result<Envelope> {
+        let content = pamp::Content {
+            content_type: 1,
+            payload: plaintext.to_vec(),
+            ttl_seconds: 0,
+            thread_id: 0,
+            parent_id: 0,
+        };
+        self.seal_content(peer, content)
+    }
+
+    /// Seals one content item for a peer and queues its envelope.
+    pub fn seal_content(
+        &mut self,
+        peer: &AccountId,
+        content: pamp::Content,
+    ) -> Result<Envelope> {
+        use rand::RngCore;
         let key = hex_encode(peer);
         let session = self
             .sessions
@@ -456,16 +473,32 @@ impl Client {
             .ok_or_else(|| Error::NotFound(key.clone()))?;
 
         let chain = session.chain()?;
-        let (k_msg, _) = pamp::message_keys(&chain);
+        let (k_msg, k_mac) = pamp::message_keys(&chain);
         let counter = session.send_counter;
-        let nonce = nonce_for(counter);
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&counter.to_be_bytes()[4..]);
+        rand::rngs::OsRng.fill_bytes(&mut nonce[4..]);
+
+        let content_bytes = content.encode()?;
+        let fill: Vec<u8> = Vec::new();
+        let mac = pamp::message_mac(&k_mac, counter, &nonce, &content_bytes, &fill);
+        let sealed = pamp::SealedBody {
+            counter,
+            nonce,
+            mac,
+            content,
+            fill,
+        };
+        let plaintext = sealed.encode()?;
         let cipher = Aes256Gcm::new_from_slice(&k_msg).map_err(|e| Error::Crypto(e.to_string()))?;
         let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce), plaintext)
+            .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
             .map_err(|e| Error::Crypto(e.to_string()))?;
 
-        let mut body = Vec::with_capacity(8 + ciphertext.len());
-        body.extend_from_slice(&counter.to_be_bytes());
+        // The nonce travels before the ciphertext, so the receiver can open
+        // the body before it reads the map. The map carries the same nonce.
+        let mut body = Vec::with_capacity(12 + ciphertext.len());
+        body.extend_from_slice(&nonce);
         body.extend_from_slice(&ciphertext);
 
         let me = self.identity.account_bytes()?;
@@ -487,8 +520,12 @@ impl Client {
         Ok(envelope)
     }
 
-    /// Opens one received envelope from a peer.
-    pub fn open_envelope(&mut self, peer: &AccountId, envelope: &Envelope) -> Result<Vec<u8>> {
+    /// Opens one received envelope from a peer and checks its MAC.
+    pub fn open_envelope(
+        &mut self,
+        peer: &AccountId,
+        envelope: &Envelope,
+    ) -> Result<pamp::Content> {
         let key = hex_encode(peer);
         let session = self
             .sessions
@@ -496,20 +533,37 @@ impl Client {
             .ok_or_else(|| Error::NotFound(key))?;
 
         let chain = session.chain()?;
-        let (k_msg, _) = pamp::message_keys(&chain);
-        let nonce = nonce_for(session.recv_counter);
-        let cipher = Aes256Gcm::new_from_slice(&k_msg).map_err(|e| Error::Crypto(e.to_string()))?;
-        if envelope.body.len() < 8 {
+        let (k_msg, k_mac) = pamp::message_keys(&chain);
+        if envelope.body.len() < 12 + 16 {
             return Err(Error::Crypto("short envelope".into()));
         }
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&envelope.body[..12]);
+        let cipher = Aes256Gcm::new_from_slice(&k_msg).map_err(|e| Error::Crypto(e.to_string()))?;
         let plaintext = cipher
-            .decrypt(Nonce::from_slice(&nonce), &envelope.body[8..])
+            .decrypt(Nonce::from_slice(&nonce), &envelope.body[12..])
             .map_err(|e| Error::Crypto(e.to_string()))?;
+
+        let sealed = pamp::SealedBody::decode(&plaintext)?;
+        if sealed.nonce != nonce {
+            return Err(Error::Crypto("nonce mismatch".into()));
+        }
+        let content_bytes = sealed.content.encode()?;
+        let mac = pamp::message_mac(
+            &k_mac,
+            sealed.counter,
+            &sealed.nonce,
+            &content_bytes,
+            &sealed.fill,
+        );
+        if !constant_time_eq(&mac, &sealed.mac) {
+            return Err(Error::Crypto("bad message MAC".into()));
+        }
 
         session.k_chain = hex_encode(&pamp::chain_advance(&chain));
         session.recv_counter += 1;
         self.save()?;
-        Ok(plaintext)
+        Ok(sealed.content)
     }
 
     /// The deposit request for a queued envelope. The mailbox token is the
@@ -587,8 +641,7 @@ impl Client {
             thread_id: 0,
             parent_id,
         };
-        let body = content.encode()?;
-        self.seal(peer, &body)?;
+        self.seal_content(peer, content)?;
         let item = self
             .outbox
             .last()
@@ -696,20 +749,18 @@ impl Client {
         let resp = transport.fetch(&req, capability)?;
         let mut out = Vec::new();
         for fetched in resp.envelopes {
-            let plain = self.open_envelope(peer, &fetched.envelope)?;
-            if let Ok(content) = pamp::Content::decode(&plain) {
-                self.messages.push(StoredMessage {
-                    peer: hex_encode(peer),
-                    direction: "in".into(),
-                    content_type: content.content_type,
-                    payload_hex: hex_encode(&content.payload),
-                    at: now_secs(),
-                    parent_id: content.parent_id,
-                });
-                if content.content_type == 1 {
-                    if let Ok(text) = String::from_utf8(content.payload) {
-                        out.push(text);
-                    }
+            let content = self.open_envelope(peer, &fetched.envelope)?;
+            self.messages.push(StoredMessage {
+                peer: hex_encode(peer),
+                direction: "in".into(),
+                content_type: content.content_type,
+                payload_hex: hex_encode(&content.payload),
+                at: now_secs(),
+                parent_id: content.parent_id,
+            });
+            if content.content_type == 1 {
+                if let Ok(text) = String::from_utf8(content.payload.clone()) {
+                    out.push(text);
                 }
             }
             transport.ack(&req.mailbox_token, capability, fetched.seq)?;
@@ -1013,12 +1064,6 @@ fn state_path(dir: &Path) -> PathBuf {
     dir.join("client.json")
 }
 
-fn nonce_for(counter: u64) -> [u8; 12] {
-    let mut nonce = [0u8; 12];
-    nonce[4..].copy_from_slice(&counter.to_be_bytes());
-    nonce
-}
-
 /// One mailbox per pair: the recipient and the sender both derive it, and
 /// no other pair shares it. The draft adds a home id and an epoch, which
 /// the client does not have yet; the label and length stay the same.
@@ -1062,6 +1107,17 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn hex_decode(s: &str) -> Result<Vec<u8>> {
     if s.len() % 2 != 0 {
         return Err(Error::Crypto("odd hex length".into()));
@@ -1102,7 +1158,8 @@ mod tests {
         b.accept_session(&a_id, &ct, &psk).unwrap();
         let env = a.seal(&b_id, b"hello").unwrap();
         let got = b.open_envelope(&a_id, &env).unwrap();
-        assert_eq!(got, b"hello");
+        assert_eq!(got.content_type, 1);
+        assert_eq!(got.payload, b"hello");
         let _ = std::fs::remove_dir_all(base);
     }
 }
