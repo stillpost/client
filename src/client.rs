@@ -18,7 +18,7 @@ use pamp::crypto::RootPublicKey;
 use pamp::{AccountId, DepositRequest, Envelope, FetchRequest, KeySchedule, key_schedule};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::transport::{DepositAck, Transport};
 
@@ -302,6 +302,10 @@ struct State {
     rooms: BTreeMap<String, String>,
     channel_posts: Vec<String>,
     messages: Vec<StoredMessage>,
+    /// The home signing key this client pinned, as hex. Empty acks from an
+    /// edition-0 home are accepted; a present signature must verify.
+    #[serde(default)]
+    pinned_home_key: Option<String>,
 }
 
 /// A Stillpost client.
@@ -314,6 +318,8 @@ pub struct Client {
     pub rooms: BTreeMap<String, String>,
     pub channel_posts: Vec<String>,
     pub messages: Vec<StoredMessage>,
+    /// The home signing key this client pinned, as hex.
+    pub pinned_home_key: Option<String>,
 }
 
 impl Client {
@@ -337,6 +343,7 @@ impl Client {
             rooms: BTreeMap::new(),
             channel_posts: Vec::new(),
             messages: Vec::new(),
+            pinned_home_key: None,
         };
         client.save()?;
         Ok(client)
@@ -364,6 +371,7 @@ impl Client {
             rooms: state.rooms,
             channel_posts: state.channel_posts,
             messages: state.messages,
+            pinned_home_key: state.pinned_home_key,
         };
         if !client.identity.has_keys() {
             return Err(Error::Crypto(
@@ -394,6 +402,7 @@ impl Client {
             rooms: self.rooms.clone(),
             channel_posts: self.channel_posts.clone(),
             messages: self.messages.clone(),
+            pinned_home_key: self.pinned_home_key.clone(),
         }
     }
 
@@ -721,6 +730,10 @@ impl Client {
             .ok_or_else(|| Error::NotFound("outbox".into()))?;
         let req = self.deposit_request(&item)?;
         let ack = transport.deposit(&req, capability)?;
+        // Verify the home's signature before the send counts as sent. A pin
+        // break leaves the message in the outbox so it can go to another
+        // home.
+        self.verify_home_ack(transport, &ack, &req.envelope.body)?;
         self.outbox.pop();
         self.messages.push(StoredMessage {
             peer: hex_encode(peer),
@@ -849,6 +862,47 @@ impl Client {
         capability: &[u8],
     ) -> Result<DepositAck> {
         self.send_content(peer, 1, text.as_bytes(), transport, capability)
+    }
+
+    /// Verifies a signed deposit acknowledgement. An empty `sig` is an
+    /// edition-0 home and passes. Otherwise the home key is pinned on first
+    /// sight and every later signature is checked against the pin; a
+    /// mismatch is a pin break and fails loudly.
+    fn verify_home_ack(
+        &mut self,
+        transport: &dyn Transport,
+        ack: &DepositAck,
+        envelope_body: &[u8],
+    ) -> Result<()> {
+        if ack.sig.is_empty() {
+            return Ok(());
+        }
+        let pinned = match &self.pinned_home_key {
+            Some(hex) => hex.clone(),
+            None => {
+                let pk = transport.home_key()?;
+                let hex = hex_encode(&pk);
+                self.pinned_home_key = Some(hex.clone());
+                self.save()?;
+                hex
+            }
+        };
+        let pk_bytes = hex_decode(&pinned)?;
+        let pk = pamp::crypto::RootPublicKey::from_bytes(&pk_bytes)?;
+        let digest = Sha512::digest(&pk_bytes);
+        let mut home_id = [0u8; 32];
+        home_id.copy_from_slice(&digest[..32]);
+        let minute = now_secs() / 60;
+        for bucket in [minute.saturating_sub(1), minute, minute + 1] {
+            let input = ack_input(&home_id, ack.seq, envelope_body, bucket);
+            if pamp::crypto::root_verify(&pk, &input, &ack.sig).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(Error::Crypto(
+            "home key pin break: the acknowledgement does not verify against the pinned home key"
+                .into(),
+        ))
     }
 
     /// Fetches, opens, and acknowledges every message from a peer.
@@ -1165,6 +1219,23 @@ impl Client {
             settings: Vec::new(),
         }
     }
+}
+
+/// The signed deposit acknowledgement input, per the relay draft:
+/// `{1: "pamp/ack/1", 2: seq, 3: envelope-hash, 4: home-id, 5: time-bucket}`,
+/// deterministically encoded. The relay computes the same bytes; the two
+/// test suites cross-check the implementations byte for byte.
+pub fn ack_input(home_id: &[u8; 32], seq: u64, envelope: &[u8], bucket: u64) -> Vec<u8> {
+    use pamp::cbor::{Value, encode};
+    let hash = Sha512::digest(envelope);
+    let input = Value::Map(vec![
+        (Value::Uint(1), Value::Text("pamp/ack/1".into())),
+        (Value::Uint(2), Value::Uint(seq)),
+        (Value::Uint(3), Value::Bytes(hash[..32].to_vec())),
+        (Value::Uint(4), Value::Bytes(home_id.to_vec())),
+        (Value::Uint(5), Value::Uint(bucket)),
+    ]);
+    encode(&input).expect("ack input encodes")
 }
 
 fn now_secs() -> u64 {

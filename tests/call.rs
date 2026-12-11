@@ -12,6 +12,11 @@ fn tone(seed: f64, n: usize) -> Vec<i16> {
 
 #[test]
 fn leg_round_trip() {
+    // The dev-dependency graph pulls two rustls providers (the relay test
+    // dep adds aws-lc-rs beside ring), so pick one explicitly.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
     let a = CallEngine::new("").expect("leg a");
     let b = CallEngine::new("").expect("leg b");
 

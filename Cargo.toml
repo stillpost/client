@@ -33,3 +33,6 @@ ureq = "2"
 [dev-dependencies]
 hex = "0.4"
 tempfile = "3"
+pamp-relay = { path = "../relay/pamp-relay" }
+axum = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }

@@ -22,7 +22,9 @@ impl Transport for Mock {
         list.push((seq, req.envelope.clone()));
         Ok(DepositAck {
             seq,
-            sig: vec![1; 64],
+            // An edition-0 home with no published signing key: the client
+            // accepts an empty signature.
+            sig: Vec::new(),
         })
     }
 

@@ -58,6 +58,12 @@ pub trait Transport {
     fn push_subscribe(&self, _endpoint: &str, _keys: &[u8], _capability: &[u8]) -> Result<Vec<u8>> {
         Err(Error::Transport("push not supported".into()))
     }
+
+    /// Fetches the home's canonical signing key. Only the HTTPS transport
+    /// carries it; a home that signs acknowledgements requires it.
+    fn home_key(&self) -> Result<Vec<u8>> {
+        Err(Error::Transport("home-key not supported".into()))
+    }
 }
 
 /// A PAMP relay over HTTPS.
@@ -102,9 +108,27 @@ impl HttpTransport {
         resp.into_reader().read_to_end(&mut out)?;
         Ok(out)
     }
+
+    fn get_raw(&self, path: &str) -> Result<Vec<u8>> {
+        let url = format!("{}/pamp/v1/{}", self.base, path);
+        let resp = self
+            .agent
+            .get(&url)
+            .call()
+            .map_err(|e| Error::Transport(e.to_string()))?;
+        let mut out = Vec::new();
+        resp.into_reader().read_to_end(&mut out)?;
+        Ok(out)
+    }
 }
 
 impl Transport for HttpTransport {
+    /// Fetches the home's canonical signing key from
+    /// `GET /pamp/v1/home-key`.
+    fn home_key(&self) -> Result<Vec<u8>> {
+        self.get_raw("home-key")
+    }
+
     fn deposit(&self, req: &DepositRequest, _capability: &[u8]) -> Result<DepositAck> {
         let body = req.encode()?;
         // The deposit capability is part of the request; the header must
