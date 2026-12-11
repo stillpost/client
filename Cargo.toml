@@ -33,6 +33,3 @@ ureq = "2"
 [dev-dependencies]
 hex = "0.4"
 tempfile = "3"
-
-[patch.crates-io]
-pamp = { path = "../protocol/pamp" }
