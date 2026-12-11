@@ -468,7 +468,8 @@ impl Client {
         body.extend_from_slice(&counter.to_be_bytes());
         body.extend_from_slice(&ciphertext);
 
-        let mailbox_token = mailbox_token(peer, counter);
+        let me = self.identity.account_bytes()?;
+        let mailbox_token = mailbox_token(peer, &me);
         let envelope = Envelope {
             mailbox_token,
             size_class: size_class(body.len()),
@@ -511,23 +512,34 @@ impl Client {
         Ok(plaintext)
     }
 
-    /// The deposit request for a queued envelope.
+    /// The deposit request for a queued envelope. The mailbox token is the
+    /// same one the envelope carries, so an ack can find it again.
     pub fn deposit_request(&self, item: &OutboxItem) -> Result<DepositRequest> {
         let peer = hex_decode(&item.peer)?;
+        let peer: AccountId = peer
+            .try_into()
+            .map_err(|_| Error::Crypto("peer account id size".into()))?;
+        let me = self.identity.account_bytes()?;
         let capability = capability_for(&peer);
+        let mut envelope = Envelope::decode(&hex_decode(&item.envelope_hex)?)?;
+        envelope.mailbox_token = mailbox_token(&peer, &me);
         Ok(DepositRequest {
-            mailbox_token: mailbox_token_from(&peer, 0),
+            mailbox_token: envelope.mailbox_token,
             capability,
-            envelope: Envelope::decode(&hex_decode(&item.envelope_hex)?)?,
+            envelope,
         })
     }
 
-    /// A fetch request for a peer mailbox.
-    pub fn fetch_request(&self, peer: &AccountId, from_counter: u64) -> FetchRequest {
-        FetchRequest {
-            mailbox_token: mailbox_token(peer, from_counter),
+    /// A fetch request for the mailbox this device shares with `peer`.
+    /// Each peer has its own token, so one sender cannot fill, read or
+    /// acknowledge another sender's queue.
+    pub fn fetch_request(&self, peer: &AccountId, from_counter: u64) -> Result<FetchRequest> {
+        let me = self.identity.account_bytes()?;
+        Ok(FetchRequest {
+            mailbox_token: mailbox_token(&me, peer),
+            capability: capability_for(peer),
             from_counter,
-        }
+        })
     }
 
     /// This device's account id.
@@ -680,8 +692,7 @@ impl Client {
         transport: &dyn Transport,
         capability: &[u8],
     ) -> Result<Vec<String>> {
-        let me = self.identity.account_bytes()?;
-        let req = self.fetch_request(&me, 0);
+        let req = self.fetch_request(peer, 0)?;
         let resp = transport.fetch(&req, capability)?;
         let mut out = Vec::new();
         for fetched in resp.envelopes {
@@ -701,7 +712,7 @@ impl Client {
                     }
                 }
             }
-            transport.ack(&fetched.envelope.mailbox_token, capability, fetched.seq)?;
+            transport.ack(&req.mailbox_token, capability, fetched.seq)?;
         }
         self.save()?;
         Ok(out)
@@ -742,6 +753,8 @@ impl Client {
             version,
             devices: vec![entry],
             root_sig: Vec::new(),
+            signer: 0,
+            signer_device: None,
         };
         roster.root_sig = authority.sign(&roster.encode()?);
         Ok(roster)
@@ -841,6 +854,7 @@ impl Client {
         let kem_pk = self.identity.device_kem_public()?;
         let mut contact_token = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut contact_token);
+        let roster = self.roster(authority, version)?;
         let mut record = pamp::LocatorRecord {
             account_id: self.identity.account_bytes()?,
             version,
@@ -863,6 +877,9 @@ impl Client {
                 vrf_output: Vec::new(),
                 witness_sigs: Vec::new(),
             },
+            roster,
+            signer: 0,
+            signer_device: None,
         };
         record.root_sig = authority.sign(&record.encode()?);
         Ok(record)
@@ -1002,20 +1019,18 @@ fn nonce_for(counter: u64) -> [u8; 12] {
     nonce
 }
 
-fn mailbox_token(peer: &AccountId, counter: u64) -> [u8; 32] {
-    let mut h = Sha256::new();
+/// One mailbox per pair: the recipient and the sender both derive it, and
+/// no other pair shares it. The draft adds a home id and an epoch, which
+/// the client does not have yet; the label and length stay the same.
+fn mailbox_token(recipient: &AccountId, sender: &AccountId) -> [u8; 32] {
+    let mut h = sha2::Sha512::new();
     h.update(b"pamp/mailbox/1");
-    h.update(peer);
-    h.update(counter.to_be_bytes());
-    h.finalize().into()
-}
-
-fn mailbox_token_from(peer: &[u8], counter: u64) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"pamp/mailbox/1");
-    h.update(peer);
-    h.update(counter.to_be_bytes());
-    h.finalize().into()
+    h.update(recipient);
+    h.update(sender);
+    let out = h.finalize();
+    let mut token = [0u8; 32];
+    token.copy_from_slice(&out[..32]);
+    token
 }
 
 fn capability_for(peer: &[u8]) -> [u8; 32] {
@@ -1027,11 +1042,13 @@ fn capability_for(peer: &[u8]) -> [u8; 32] {
 
 fn size_class(len: usize) -> u64 {
     match len {
-        0..=255 => 0,
-        256..=1023 => 1,
-        1024..=4095 => 2,
-        4096..=16383 => 3,
-        _ => 4,
+        0..=256 => 0,
+        257..=1024 => 1,
+        1025..=4096 => 2,
+        4097..=16384 => 3,
+        16385..=65536 => 4,
+        65537..=262144 => 5,
+        _ => 6,
     }
 }
 

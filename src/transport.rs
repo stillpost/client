@@ -222,7 +222,7 @@ impl Transport for HttpTransport {
             (Value::Uint(1), Value::Text(endpoint.to_string())),
             (Value::Uint(2), Value::Bytes(keys.to_vec())),
         ]))?;
-        let out = self.post("push/subscribe", &body, Some(capability))?;
+        let out = self.post("push-subscribe", &body, Some(capability))?;
         let v = decode(&out)?;
         let m = as_map(&v)?;
         Ok(as_bytes(get(m, 1)?)?.to_vec())
