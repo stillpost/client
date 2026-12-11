@@ -226,6 +226,12 @@ pub struct Session {
     pub k_chain: String,
     pub send_counter: u64,
     pub recv_counter: u64,
+    /// Chains for counters skipped by an out-of-order arrival.
+    #[serde(default)]
+    pub skipped: Vec<(u64, String)>,
+    /// Recent `(counter, nonce)` pairs, to reject a replay.
+    #[serde(default)]
+    pub replay: Vec<(u64, String)>,
 }
 
 impl Session {
@@ -236,6 +242,8 @@ impl Session {
             k_chain: hex_encode(&keys.k_chain),
             send_counter: 0,
             recv_counter: 0,
+            skipped: Vec::new(),
+            replay: Vec::new(),
         }
     }
 
@@ -495,9 +503,11 @@ impl Client {
             .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
             .map_err(|e| Error::Crypto(e.to_string()))?;
 
-        // The nonce travels before the ciphertext, so the receiver can open
-        // the body before it reads the map. The map carries the same nonce.
-        let mut body = Vec::with_capacity(12 + ciphertext.len());
+        // The counter and the nonce travel before the ciphertext, so the
+        // receiver can pick the right chain and open the body before it
+        // reads the map. The map repeats both and the receiver checks them.
+        let mut body = Vec::with_capacity(20 + ciphertext.len());
+        body.extend_from_slice(&counter.to_be_bytes());
         body.extend_from_slice(&nonce);
         body.extend_from_slice(&ciphertext);
 
@@ -532,21 +542,61 @@ impl Client {
             .get_mut(&key)
             .ok_or_else(|| Error::NotFound(key))?;
 
-        let chain = session.chain()?;
-        let (k_msg, k_mac) = pamp::message_keys(&chain);
-        if envelope.body.len() < 12 + 16 {
+        if envelope.body.len() < 8 + 12 + 16 {
             return Err(Error::Crypto("short envelope".into()));
         }
+        let counter = u64::from_be_bytes(
+            envelope.body[..8]
+                .try_into()
+                .map_err(|_| Error::Crypto("counter size".into()))?,
+        );
         let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&envelope.body[..12]);
+        nonce.copy_from_slice(&envelope.body[8..20]);
+        let nonce_hex = hex_encode(&nonce);
+        if session
+            .replay
+            .iter()
+            .any(|(c, n)| *c == counter && n == &nonce_hex)
+        {
+            return Err(Error::Crypto("replayed envelope".into()));
+        }
+
+        let chain = if counter == session.recv_counter {
+            session.chain()?
+        } else if counter < session.recv_counter {
+            let pos = session
+                .skipped
+                .iter()
+                .position(|(c, _)| *c == counter)
+                .ok_or_else(|| Error::Crypto("counter outside the window".into()))?;
+            let (_, stored) = session.skipped.remove(pos);
+            let bytes = hex_decode(&stored)?;
+            bytes
+                .try_into()
+                .map_err(|_| Error::Crypto("chain size".into()))?
+        } else {
+            if counter - session.recv_counter > RECV_WINDOW {
+                return Err(Error::Crypto("counter outside the window".into()));
+            }
+            let mut c = session.chain()?;
+            let mut k = session.recv_counter;
+            while k < counter {
+                session.skipped.push((k, hex_encode(&c)));
+                c = pamp::chain_advance(&c);
+                k += 1;
+            }
+            c
+        };
+
+        let (k_msg, k_mac) = pamp::message_keys(&chain);
         let cipher = Aes256Gcm::new_from_slice(&k_msg).map_err(|e| Error::Crypto(e.to_string()))?;
         let plaintext = cipher
-            .decrypt(Nonce::from_slice(&nonce), &envelope.body[12..])
+            .decrypt(Nonce::from_slice(&nonce), &envelope.body[20..])
             .map_err(|e| Error::Crypto(e.to_string()))?;
 
         let sealed = pamp::SealedBody::decode(&plaintext)?;
-        if sealed.nonce != nonce {
-            return Err(Error::Crypto("nonce mismatch".into()));
+        if sealed.nonce != nonce || sealed.counter != counter {
+            return Err(Error::Crypto("header mismatch".into()));
         }
         let content_bytes = sealed.content.encode()?;
         let mac = pamp::message_mac(
@@ -560,10 +610,31 @@ impl Client {
             return Err(Error::Crypto("bad message MAC".into()));
         }
 
-        session.k_chain = hex_encode(&pamp::chain_advance(&chain));
-        session.recv_counter += 1;
+        if counter >= session.recv_counter {
+            session.k_chain = hex_encode(&pamp::chain_advance(&chain));
+            session.recv_counter = counter + 1;
+        }
+        session.replay.push((counter, nonce_hex));
+        let floor = session.recv_counter.saturating_sub(RECV_WINDOW);
+        session.skipped.retain(|(c, _)| *c >= floor);
+        session.replay.retain(|(c, _)| *c >= floor);
         self.save()?;
         Ok(sealed.content)
+    }
+
+    /// Mixes a rekey secret into this session's chain, as the healing step
+    /// in the core document defines. Drops skipped keys and replay state.
+    pub fn heal_session(&mut self, peer: &AccountId, secret: &[u8; 64]) -> Result<()> {
+        let key = hex_encode(peer);
+        let session = self
+            .sessions
+            .get_mut(&key)
+            .ok_or_else(|| Error::NotFound(key))?;
+        let chain = session.chain()?;
+        session.k_chain = hex_encode(&pamp::heal(&chain, secret));
+        session.skipped.clear();
+        session.replay.clear();
+        self.save()
     }
 
     /// The deposit request for a queued envelope. The mailbox token is the
@@ -574,12 +645,12 @@ impl Client {
             .try_into()
             .map_err(|_| Error::Crypto("peer account id size".into()))?;
         let me = self.identity.account_bytes()?;
-        let capability = capability_for(&peer);
         let mut envelope = Envelope::decode(&hex_decode(&item.envelope_hex)?)?;
-        envelope.mailbox_token = mailbox_token(&peer, &me);
+        let token = mailbox_token(&peer, &me);
+        envelope.mailbox_token = token;
         Ok(DepositRequest {
-            mailbox_token: envelope.mailbox_token,
-            capability,
+            mailbox_token: token,
+            capability: capability_for(&token),
             envelope,
         })
     }
@@ -589,9 +660,10 @@ impl Client {
     /// acknowledge another sender's queue.
     pub fn fetch_request(&self, peer: &AccountId, from_counter: u64) -> Result<FetchRequest> {
         let me = self.identity.account_bytes()?;
+        let token = mailbox_token(&me, peer);
         Ok(FetchRequest {
-            mailbox_token: mailbox_token(&me, peer),
-            capability: capability_for(peer),
+            mailbox_token: token,
+            capability: capability_for(&token),
             from_counter,
         })
     }
@@ -784,10 +856,11 @@ impl Client {
         &mut self,
         peer: &AccountId,
         transport: &dyn Transport,
-        capability: &[u8],
+        _capability: &[u8],
     ) -> Result<Vec<String>> {
         let req = self.fetch_request(peer, 0)?;
-        let resp = transport.fetch(&req, capability)?;
+        let capability = capability_for(&req.mailbox_token);
+        let resp = transport.fetch(&req, &capability)?;
         let mut out = Vec::new();
         for fetched in resp.envelopes {
             let content = self.open_envelope(peer, &fetched.envelope)?;
@@ -804,7 +877,7 @@ impl Client {
                     out.push(text);
                 }
             }
-            transport.ack(&req.mailbox_token, capability, fetched.seq)?;
+            transport.ack(&req.mailbox_token, &capability, fetched.seq)?;
         }
         self.save()?;
         Ok(out)
@@ -1119,10 +1192,12 @@ fn mailbox_token(recipient: &AccountId, sender: &AccountId) -> [u8; 32] {
     token
 }
 
-fn capability_for(peer: &[u8]) -> [u8; 32] {
+/// The deposit capability for one mailbox. Both sides derive it from the
+/// mailbox token, so they always hold the same bytes.
+fn capability_for(mailbox_token: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"pamp/deposit/1");
-    h.update(peer);
+    h.update(mailbox_token);
     h.finalize().into()
 }
 
@@ -1147,6 +1222,9 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     }
     s
 }
+
+/// The receive window for counters that arrive out of order.
+const RECV_WINDOW: u64 = 64;
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -1217,7 +1295,7 @@ mod tests {
                 size_class: 0,
                 time_class: 0,
                 body: vec![0xaa; 4],
-                nonce: [0x22; 16],
+                nonce: [0x22; 12],
             }],
             signature: Vec::new(),
         };
@@ -1225,5 +1303,37 @@ mod tests {
         let read = Client::read_envelope_file(&path).unwrap();
         assert_eq!(read, file);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn ratchet_window_replay_and_heal() {
+        let base =
+            std::env::temp_dir().join(format!("stillpost-client-ratchet-{}", std::process::id()));
+        let (mut a, _) = Client::setup(Config::new("http://127.0.0.1", base.join("a"), "a"))
+            .unwrap();
+        let (mut b, _) = Client::setup(Config::new("http://127.0.0.1", base.join("b"), "b"))
+            .unwrap();
+        let a_id = a.identity.account_bytes().unwrap();
+        let b_id = b.identity.account_bytes().unwrap();
+        let kem = b.identity.device_kem_public().unwrap();
+        let psk = [0u8; 32];
+        let ct = a.start_session(&b_id, &kem, &psk).unwrap();
+        b.accept_session(&a_id, &ct, &psk).unwrap();
+
+        let e0 = a.seal(&b_id, b"zero").unwrap();
+        let e1 = a.seal(&b_id, b"one").unwrap();
+        let e2 = a.seal(&b_id, b"two").unwrap();
+
+        // Third first, then the two skipped counters.
+        assert_eq!(b.open_envelope(&a_id, &e2).unwrap().payload, b"two");
+        assert_eq!(b.open_envelope(&a_id, &e0).unwrap().payload, b"zero");
+        assert_eq!(b.open_envelope(&a_id, &e1).unwrap().payload, b"one");
+        // A replay of a used counter and nonce is rejected.
+        assert!(b.open_envelope(&a_id, &e2).is_err());
+
+        let secret = [9u8; 64];
+        a.heal_session(&b_id, &secret).unwrap();
+        b.heal_session(&a_id, &secret).unwrap();
+        let _ = std::fs::remove_dir_all(base);
     }
 }
