@@ -477,11 +477,7 @@ impl Client {
     }
 
     /// Seals one content item for a peer and queues its envelope.
-    pub fn seal_content(
-        &mut self,
-        peer: &AccountId,
-        content: pamp::Content,
-    ) -> Result<Envelope> {
+    pub fn seal_content(&mut self, peer: &AccountId, content: pamp::Content) -> Result<Envelope> {
         use rand::RngCore;
         let key = hex_encode(peer);
         let session = self
@@ -1372,10 +1368,10 @@ mod tests {
     fn ratchet_window_replay_and_heal() {
         let base =
             std::env::temp_dir().join(format!("stillpost-client-ratchet-{}", std::process::id()));
-        let (mut a, _) = Client::setup(Config::new("http://127.0.0.1", base.join("a"), "a"))
-            .unwrap();
-        let (mut b, _) = Client::setup(Config::new("http://127.0.0.1", base.join("b"), "b"))
-            .unwrap();
+        let (mut a, _) =
+            Client::setup(Config::new("http://127.0.0.1", base.join("a"), "a")).unwrap();
+        let (mut b, _) =
+            Client::setup(Config::new("http://127.0.0.1", base.join("b"), "b")).unwrap();
         let a_id = a.identity.account_bytes().unwrap();
         let b_id = b.identity.account_bytes().unwrap();
         let kem = b.identity.device_kem_public().unwrap();

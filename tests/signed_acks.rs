@@ -20,7 +20,8 @@ async fn spawn_relay(seed: &[u8]) -> (String, tokio::task::JoinHandle<()>) {
 fn temp_client(name: &str) -> (Client, std::path::PathBuf) {
     let base = std::env::temp_dir().join(format!("pamp-client-acks-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    let (client, _phrase) = Client::setup(Config::new("http://unused", base.clone(), name)).unwrap();
+    let (client, _phrase) =
+        Client::setup(Config::new("http://unused", base.clone(), name)).unwrap();
     (client, base)
 }
 
