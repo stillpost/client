@@ -248,9 +248,36 @@ pub struct Session {
     #[serde(default)]
     pub peer_epoch: Option<u64>,
     /// This side's ratchet KEM secret key seed (hex), offered in
-    /// session-init; the rekey pass uses it to answer.
+    /// session-init; rekey answers decapsulate with it.
     #[serde(default)]
     pub ratchet_seed: Option<String>,
+    /// The peer's latest ratchet KEM offer (hex of the public key
+    /// bytes), from session-init field 4 or a rekey's new offer.
+    #[serde(default)]
+    pub peer_ratchet_pk: Option<String>,
+    /// Count of rekeys this side has sent (the rekey round).
+    #[serde(default)]
+    pub my_rekey_round: u64,
+    /// The highest peer rekey round seen; stale rekeys are dropped.
+    #[serde(default)]
+    pub peer_rekey_round: u64,
+    /// Messages sent since this side's last rekey.
+    #[serde(default)]
+    pub msgs_since_rekey: u64,
+    /// Unix seconds of this side's last rekey.
+    #[serde(default)]
+    pub last_rekey_at: u64,
+    /// My mailbox epoch: 0 until rotation.
+    #[serde(default)]
+    pub my_epoch: u64,
+    /// My mailbox key for `my_epoch` (hex). Absent at epoch 0, where
+    /// the key derives from the session root.
+    #[serde(default)]
+    pub my_mailbox_key: Option<String>,
+    /// Set when a completed rekey asks for a new epoch announcement;
+    /// the fetch path performs it.
+    #[serde(default)]
+    pub pending_rotation: bool,
 }
 
 impl Session {
@@ -267,6 +294,14 @@ impl Session {
             peer_deposit_cap: None,
             peer_epoch: None,
             ratchet_seed: None,
+            peer_ratchet_pk: None,
+            my_rekey_round: 0,
+            peer_rekey_round: 0,
+            msgs_since_rekey: 0,
+            my_epoch: 0,
+            my_mailbox_key: None,
+            pending_rotation: false,
+            last_rekey_at: now_secs(),
         }
     }
 
@@ -537,6 +572,43 @@ impl Client {
             .ok_or_else(|| Error::NotFound(key.clone()))?;
 
         let chain = session.chain()?;
+        // The rekey cadence: at the message or day limit, this message
+        // carries a rekey (core draft, "Healing triggers"). The keys
+        // of the carrying message derive from the chain in force; both
+        // sides heal that chain and advance from the healed one.
+        let mut rekey_out: Option<pamp::Rekey> = None;
+        let mut rekey_secret: Option<[u8; 64]> = None;
+        session.msgs_since_rekey += 1;
+        let due = session.msgs_since_rekey >= REKEY_CADENCE_MSGS
+            || now_secs().saturating_sub(session.last_rekey_at) > REKEY_CADENCE_DAYS * 86_400;
+        if due {
+            let (ratchet_sk, ratchet_pk) = pamp::crypto::kem_keygen()?;
+            let mut ct_opt = None;
+            if let Some(peer_pk_hex) = &session.peer_ratchet_pk {
+                let pk_bytes = hex_decode(peer_pk_hex)?;
+                let peer_pk = pamp::crypto::KemPublicKey::from_bytes(&pk_bytes)?;
+                let (r, ct_raw) = pamp::crypto::kem_encapsulate(&peer_pk)?;
+                let mut ct_x = [0u8; 56];
+                ct_x.copy_from_slice(&ct_raw[..56]);
+                ct_opt = Some(pamp::HybridKemCt {
+                    ct_x,
+                    ct_ml: ct_raw[56..].to_vec(),
+                });
+                rekey_secret = Some(r);
+            }
+            session.my_rekey_round += 1;
+            session.ratchet_seed = Some(hex_encode(&ratchet_sk.to_seed()));
+            session.last_rekey_at = now_secs();
+            session.msgs_since_rekey = 0;
+            rekey_out = Some(pamp::Rekey {
+                new_ratchet_pk: pamp::HybridKemPk {
+                    pk_x: ratchet_pk.x,
+                    pk_ml: ratchet_pk.ml,
+                },
+                hybrid_kem_ct: ct_opt,
+                round: session.my_rekey_round,
+            });
+        }
         let (k_msg, k_mac) = pamp::message_keys(&chain);
         let counter = session.send_counter;
         let mut nonce = [0u8; 12];
@@ -552,6 +624,7 @@ impl Client {
             mac,
             content,
             fill,
+            rekey: rekey_out,
         };
         let plaintext = sealed.encode()?;
         let cipher = Aes256Gcm::new_from_slice(&k_msg).map_err(|e| Error::Crypto(e.to_string()))?;
@@ -575,7 +648,14 @@ impl Client {
             body,
         };
 
-        session.k_chain = hex_encode(&pamp::chain_advance(&chain));
+        // Heal the chain in force with the rekey secret, then advance:
+        // the next message derives from the healed chain (core draft,
+        // "Healing").
+        let healed = match rekey_secret {
+            Some(r) => pamp::heal(&chain, &r),
+            None => chain,
+        };
+        session.k_chain = hex_encode(&pamp::chain_advance(&healed));
         session.send_counter += 1;
         self.outbox.push(OutboxItem {
             peer: key,
@@ -653,6 +733,33 @@ impl Client {
         if sealed.nonce != nonce || sealed.counter != counter {
             return Err(Error::Crypto("header mismatch".into()));
         }
+        // A riding rekey heals the chain in force; stale rounds are
+        // dropped (core draft, "Healing triggers").
+        let mut healed_chain: Option<[u8; 64]> = None;
+        if let Some(rekey) = &sealed.rekey {
+            if rekey.round > session.peer_rekey_round {
+                session.peer_rekey_round = rekey.round;
+                let mut pk_bytes = Vec::with_capacity(56 + rekey.new_ratchet_pk.pk_ml.len());
+                pk_bytes.extend_from_slice(&rekey.new_ratchet_pk.pk_x);
+                pk_bytes.extend_from_slice(&rekey.new_ratchet_pk.pk_ml);
+                session.peer_ratchet_pk = Some(hex_encode(&pk_bytes));
+                if let Some(ct) = &rekey.hybrid_kem_ct {
+                    let seed = session.ratchet_seed.as_ref().ok_or_else(|| {
+                        Error::Crypto("no ratchet key to answer this rekey".into())
+                    })?;
+                    let sk = pamp::crypto::KemSecretKey::from_seed(&hex_decode(seed)?)?;
+                    let mut ct_bytes = Vec::with_capacity(ct.ct_x.len() + ct.ct_ml.len());
+                    ct_bytes.extend_from_slice(&ct.ct_x);
+                    ct_bytes.extend_from_slice(&ct.ct_ml);
+                    let r = pamp::crypto::kem_decapsulate(&sk, &ct_bytes)?;
+                    healed_chain = Some(pamp::heal(&chain, &r));
+                    // A completed rekey asks for a new epoch
+                    // announcement; the fetch path performs it (relay
+                    // draft, "Mailbox token").
+                    session.pending_rotation = true;
+                }
+            }
+        }
         let content_bytes = sealed.content.encode()?;
         let mac = pamp::message_mac(
             &k_mac,
@@ -666,7 +773,14 @@ impl Client {
         }
 
         if counter >= session.recv_counter {
-            session.k_chain = hex_encode(&pamp::chain_advance(&chain));
+            // Advance from the healed chain when a rekey arrived (core
+            // draft, "Healing": the derivation continues from the
+            // healed chain).
+            let next = match healed_chain {
+                Some(h) => h,
+                None => chain,
+            };
+            session.k_chain = hex_encode(&pamp::chain_advance(&next));
             session.recv_counter = counter + 1;
         }
         session.replay.push((counter, nonce_hex));
@@ -766,15 +880,76 @@ impl Client {
         ))
     }
 
-    /// The token of the PEER's receiving mailbox for the session.
+    /// The token of the PEER's receiving mailbox for the session, at
+    /// their announced epoch (relay draft, "Mailbox token"). Without an
+    /// announcement the token derives at epoch 0.
     fn peer_mailbox_token(&self, peer: &AccountId) -> Result<[u8; 32]> {
+        let session = self.session_of(peer)?;
+        if let (Some(key_hex), Some(epoch)) = (&session.peer_mailbox_key, session.peer_epoch) {
+            let key: [u8; 32] = hex_decode(key_hex)?
+                .try_into()
+                .map_err(|_| Error::Crypto("mailbox key size".into()))?;
+            let home_id = self.pinned_home_id()?;
+            return Ok(session_token(
+                &key,
+                &RecipientId::Account(*peer),
+                &home_id,
+                epoch,
+            ));
+        }
         self.session_mailbox(peer, peer)
     }
 
-    /// The token of MY receiving mailbox for the session with `peer`.
-    fn my_mailbox_token(&self, peer: &AccountId) -> Result<[u8; 32]> {
+    /// The tokens of MY receiving mailboxes for the session with `peer`:
+    /// the current epoch, and the previous one while deposits may
+    /// still be in flight to it.
+    fn my_mailbox_tokens(&self, peer: &AccountId) -> Result<Vec<[u8; 32]>> {
         let me = self.identity.account_bytes()?;
-        self.session_mailbox(peer, &me)
+        let session = self.session_of(peer)?;
+        let home_id = self.pinned_home_id()?;
+        let mut out = Vec::new();
+        match &session.my_mailbox_key {
+            Some(key_hex) => {
+                let key: [u8; 32] = hex_decode(key_hex)?
+                    .try_into()
+                    .map_err(|_| Error::Crypto("mailbox key size".into()))?;
+                out.push(session_token(
+                    &key,
+                    &RecipientId::Account(me),
+                    &home_id,
+                    session.my_epoch,
+                ));
+                if session.my_epoch > 0 {
+                    // The previous epoch's key: random if it announced
+                    // one, derived if it was epoch 0.
+                    // The key is no longer stored after rotation, so
+                    // re-derive epoch 0 only when that was the epoch.
+                    if session.my_epoch == 1 {
+                        let k_root: [u8; 64] = hex_decode(&session.k_root)?
+                            .try_into()
+                            .map_err(|_| Error::Crypto("root key size".into()))?;
+                        out.push(session_token(
+                            &pamp::mailbox_key_epoch0(&k_root),
+                            &RecipientId::Account(me),
+                            &home_id,
+                            0,
+                        ));
+                    }
+                }
+            }
+            None => {
+                let k_root: [u8; 64] = hex_decode(&session.k_root)?
+                    .try_into()
+                    .map_err(|_| Error::Crypto("root key size".into()))?;
+                out.push(session_token(
+                    &pamp::mailbox_key_epoch0(&k_root),
+                    &RecipientId::Account(me),
+                    &home_id,
+                    0,
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// Creates the mailbox this device fetches for the session with
@@ -787,7 +962,11 @@ impl Client {
         transport: &dyn Transport,
     ) -> Result<()> {
         self.ensure_home_pin(transport)?;
-        let token = self.my_mailbox_token(peer)?;
+        let token = self
+            .my_mailbox_tokens(peer)?
+            .first()
+            .copied()
+            .ok_or_else(|| Error::NotFound("no mailbox token".into()))?;
         let dev = self.device_capability()?;
         transport.capability_issue(&token, 2, 0, &capability_hash(&dev), &dev)
     }
@@ -802,7 +981,11 @@ impl Client {
         transport: &dyn Transport,
     ) -> Result<[u8; 32]> {
         self.ensure_home_pin(transport)?;
-        let token = self.my_mailbox_token(peer)?;
+        let token = self
+            .my_mailbox_tokens(peer)?
+            .first()
+            .copied()
+            .ok_or_else(|| Error::NotFound("no mailbox token".into()))?;
         let dev = self.device_capability()?;
         let mut cap = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut cap);
@@ -1075,6 +1258,18 @@ impl Client {
             ct.extend_from_slice(&fm.init.hybrid_kem_ct.ct_ml);
             let ss_intro = pamp::crypto::kem_decapsulate(&sk, &ct)?;
             self.open_session(&sender, &ss_intro, &[0u8; 32])?;
+            {
+                let session = self
+                    .sessions
+                    .get_mut(&hex_encode(&sender))
+                    .ok_or_else(|| Error::NotFound("no session".into()))?;
+                let mut pk_bytes = Vec::with_capacity(
+                    fm.init.ratchet_pk.pk_x.len() + fm.init.ratchet_pk.pk_ml.len(),
+                );
+                pk_bytes.extend_from_slice(&fm.init.ratchet_pk.pk_x);
+                pk_bytes.extend_from_slice(&fm.init.ratchet_pk.pk_ml);
+                session.peer_ratchet_pk = Some(hex_encode(&pk_bytes));
+            }
             if let Some(ann) = &fm.init.epoch_announcement {
                 let session = self
                     .sessions
@@ -1104,6 +1299,31 @@ impl Client {
                 }
             }
             transport.ack(&token, &dev, fetched.seq)?;
+        }
+        // The reply path: each accepted sender gets this side's epoch-0
+        // announcement back, so their replies deposit to this
+        // mailbox with the capability it names (relay draft, "The
+        // first message and the reply path").
+        let senders: Vec<AccountId> = out.iter().map(|(id, _)| *id).collect();
+        for sender in senders {
+            self.register_session_mailbox(&sender, transport)?;
+            let cap = self.issue_deposit_capability(&sender, transport)?;
+            let session = self
+                .sessions
+                .get(&hex_encode(&sender))
+                .ok_or_else(|| Error::NotFound("no session".into()))?;
+            let k_root: [u8; 64] = hex_decode(&session.k_root)?
+                .try_into()
+                .map_err(|_| Error::Crypto("root key size".into()))?;
+            let home_id = self.pinned_home_id()?;
+            let announcement = pamp::EpochAnnouncement {
+                epoch: 0,
+                mailbox_key: pamp::mailbox_key_epoch0(&k_root),
+                homes: vec![(home_id, cap)],
+            };
+            let sender_cap = self.peer_deposit_capability(&sender)?;
+            self.save()?;
+            self.send_content(&sender, 20, &announcement.encode()?, transport, &sender_cap)?;
         }
         self.save()?;
         Ok(out)
@@ -1144,7 +1364,11 @@ impl Client {
     /// Each peer has its own token, so one sender cannot fill, read or
     /// acknowledge another sender's queue.
     pub fn fetch_request(&self, peer: &AccountId, from_counter: u64) -> Result<FetchRequest> {
-        let token = self.my_mailbox_token(peer)?;
+        let token = self
+            .my_mailbox_tokens(peer)?
+            .first()
+            .copied()
+            .ok_or_else(|| Error::NotFound("no mailbox token".into()))?;
         Ok(FetchRequest {
             mailbox_token: token,
             // The HTTPS binding carries the capability in the header only.
@@ -1389,28 +1613,113 @@ impl Client {
         capability: &[u8],
     ) -> Result<Vec<String>> {
         self.ensure_home_pin(transport)?;
-        let req = self.fetch_request(peer, 0)?;
-        let resp = transport.fetch(&req, capability)?;
+        let tokens = self.my_mailbox_tokens(peer)?;
         let mut out = Vec::new();
-        for fetched in resp.envelopes {
-            let content = self.open_envelope(peer, &fetched.envelope)?;
-            self.messages.push(StoredMessage {
-                peer: hex_encode(peer),
-                direction: "in".into(),
-                content_type: content.content_type,
-                payload_hex: hex_encode(&content.payload),
-                at: now_secs(),
-                parent_id: content.parent_id,
-            });
-            if content.content_type == 1 {
-                if let Ok(text) = String::from_utf8(content.payload.clone()) {
-                    out.push(text);
+        let mut rotate = false;
+        for token in tokens {
+            let req = pamp::FetchRequest {
+                mailbox_token: token,
+                capability: None,
+                from_counter: 0,
+            };
+            let resp = transport.fetch(&req, capability)?;
+            for fetched in resp.envelopes {
+                let content = self.open_envelope(peer, &fetched.envelope)?;
+                if content.content_type == 20 {
+                    // A mailbox epoch announcement (relay draft, "The
+                    // first message and the reply path"). Store the
+                    // peer's new epoch; it is not a message.
+                    if let Ok(ann) = pamp::EpochAnnouncement::decode(&content.payload) {
+                        if let Some(session) = self.sessions.get_mut(&hex_encode(peer)) {
+                            session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
+                            session.peer_epoch = Some(ann.epoch);
+                            if let Some((_, cap)) = ann.homes.first() {
+                                session.peer_deposit_cap = Some(hex_encode(cap));
+                            }
+                        }
+                    }
+                    transport.ack(&token, capability, fetched.seq)?;
+                    continue;
                 }
+                if let Some(session) = self.sessions.get(&hex_encode(peer)) {
+                    if session.pending_rotation {
+                        rotate = true;
+                    }
+                }
+                self.messages.push(StoredMessage {
+                    peer: hex_encode(peer),
+                    direction: "in".into(),
+                    content_type: content.content_type,
+                    payload_hex: hex_encode(&content.payload),
+                    at: now_secs(),
+                    parent_id: content.parent_id,
+                });
+                if content.content_type == 1 {
+                    if let Ok(text) = String::from_utf8(content.payload.clone()) {
+                        out.push(text);
+                    }
+                }
+                transport.ack(&token, capability, fetched.seq)?;
             }
-            transport.ack(&req.mailbox_token, capability, fetched.seq)?;
         }
         self.save()?;
+        // A completed rekey asks this side to announce a new mailbox
+        // epoch (relay draft, "Mailbox token"): a fresh random key, the
+        // new mailbox registered before the announcement goes out, and
+        // the announcement sent to the peer's current mailbox as
+        // content type 20.
+        if rotate {
+            self.rotate_epoch(peer, transport)?;
+        }
         Ok(out)
+    }
+
+    /// Announces my next mailbox epoch for the session with `peer`.
+    fn rotate_epoch(&mut self, peer: &AccountId, transport: &dyn Transport) -> Result<()> {
+        let me = self.identity.account_bytes()?;
+        let (epoch, key, pending) = {
+            let session = self
+                .sessions
+                .get_mut(&hex_encode(peer))
+                .ok_or_else(|| Error::NotFound("no session".into()))?;
+            session.pending_rotation = false;
+            session.my_epoch += 1;
+            let mut key = [0u8; 32];
+            use rand::RngCore;
+            rand::rngs::OsRng.fill_bytes(&mut key);
+            session.my_mailbox_key = Some(hex_encode(&key));
+            (session.my_epoch, key, session.peer_deposit_cap.clone())
+        };
+        self.save()?;
+        let token = self
+            .my_mailbox_tokens(peer)?
+            .first()
+            .copied()
+            .ok_or_else(|| Error::NotFound("no mailbox token".into()))?;
+        let dev = self.device_capability()?;
+        transport.capability_issue(&token, 2, 0, &capability_hash(&dev), &dev)?;
+        let new_cap = self.issue_deposit_capability(peer, transport)?;
+        let home_id = self.pinned_home_id()?;
+        let announcement = pamp::EpochAnnouncement {
+            epoch,
+            mailbox_key: key,
+            homes: vec![(home_id, new_cap)],
+        };
+        // The announcement deposits to the peer's current mailbox. If
+        // the peer has issued no capability yet, the rotation waits
+        // for the next receive.
+        if let Some(cap_hex) = pending {
+            let cap: [u8; 32] = hex_decode(&cap_hex)?
+                .try_into()
+                .map_err(|_| Error::Crypto("capability size".into()))?;
+            self.send_content(peer, 20, &announcement.encode()?, transport, &cap)?;
+            let _ = me;
+        } else {
+            if let Some(session) = self.sessions.get_mut(&hex_encode(peer)) {
+                session.pending_rotation = true;
+            }
+        }
+        Ok(())
     }
 
     /// Case-insensitive search over stored text messages.
@@ -1793,6 +2102,11 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 /// The receive window for counters that arrive out of order.
 const RECV_WINDOW: u64 = 64;
+
+/// The HTTPS rekey cadence: 32 messages or 7 days (core draft,
+/// "Cadence"; bearer capabilities fields 4 and 6).
+const REKEY_CADENCE_MSGS: u64 = 32;
+const REKEY_CADENCE_DAYS: u64 = 7;
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
