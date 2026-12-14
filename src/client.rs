@@ -235,6 +235,22 @@ pub struct Session {
     /// Recent `(counter, nonce)` pairs, to reject a replay.
     #[serde(default)]
     pub replay: Vec<(u64, String)>,
+    /// The peer's announced mailbox key (hex), from their epoch
+    /// announcement in the first message (relay draft, "The first
+    /// message and the reply path").
+    #[serde(default)]
+    pub peer_mailbox_key: Option<String>,
+    /// The deposit capability the peer issued for their mailbox (hex),
+    /// from the same announcement.
+    #[serde(default)]
+    pub peer_deposit_cap: Option<String>,
+    /// The peer's mailbox epoch, from the same announcement.
+    #[serde(default)]
+    pub peer_epoch: Option<u64>,
+    /// This side's ratchet KEM secret key seed (hex), offered in
+    /// session-init; the rekey pass uses it to answer.
+    #[serde(default)]
+    pub ratchet_seed: Option<String>,
 }
 
 impl Session {
@@ -247,6 +263,10 @@ impl Session {
             recv_counter: 0,
             skipped: Vec::new(),
             replay: Vec::new(),
+            peer_mailbox_key: None,
+            peer_deposit_cap: None,
+            peer_epoch: None,
+            ratchet_seed: None,
         }
     }
 
@@ -314,6 +334,14 @@ struct State {
     /// "capability-issue", device scope).
     #[serde(default)]
     device_capability: Option<String>,
+    /// The intro secret of the live contact code, as hex. Chosen per
+    /// token and never published (locator draft, "Contact token").
+    #[serde(default)]
+    intro_secret: Option<String>,
+    /// This account's published locator record, as hex, so the intro
+    /// mailbox token can be read back for fetching.
+    #[serde(default)]
+    my_locator: Option<String>,
 }
 
 /// A Stillpost client.
@@ -330,6 +358,10 @@ pub struct Client {
     pub pinned_home_key: Option<String>,
     /// This device's capability, as hex.
     pub device_capability: Option<String>,
+    /// The intro secret of the live contact code, as hex.
+    pub intro_secret: Option<String>,
+    /// This account's published locator record, as hex.
+    pub my_locator: Option<String>,
 }
 
 impl Client {
@@ -355,6 +387,8 @@ impl Client {
             messages: Vec::new(),
             pinned_home_key: None,
             device_capability: None,
+            intro_secret: None,
+            my_locator: None,
         };
         client.save()?;
         Ok(client)
@@ -384,6 +418,8 @@ impl Client {
             messages: state.messages,
             pinned_home_key: state.pinned_home_key,
             device_capability: state.device_capability,
+            intro_secret: state.intro_secret,
+            my_locator: state.my_locator,
         };
         if !client.identity.has_keys() {
             return Err(Error::Crypto(
@@ -416,6 +452,8 @@ impl Client {
             messages: self.messages.clone(),
             pinned_home_key: self.pinned_home_key.clone(),
             device_capability: self.device_capability.clone(),
+            intro_secret: self.intro_secret.clone(),
+            my_locator: self.my_locator.clone(),
         }
     }
 
@@ -770,6 +808,318 @@ impl Client {
         rand::rngs::OsRng.fill_bytes(&mut cap);
         transport.capability_issue(&token, 1, 0, &capability_hash(&cap), &dev)?;
         Ok(cap)
+    }
+
+    /// This account's published locator record, to hand to a new contact
+    /// out of band until the relay serves locator operations.
+    pub fn my_locator_record(&self) -> Result<pamp::LocatorRecord> {
+        let hex = self
+            .my_locator
+            .as_ref()
+            .ok_or_else(|| Error::NotFound("no locator record; build one with locator()".into()))?;
+        Ok(pamp::LocatorRecord::decode(&hex_decode(hex)?)?)
+    }
+
+    /// The contact code for this account's published locator record:
+    /// the record's token, its salt and the never-published intro
+    /// secret (locator draft, "Contact token").
+    pub fn contact_code(&self) -> Result<pamp::ContactCode> {
+        let record = self.my_locator_record()?;
+        let secret = self
+            .intro_secret
+            .as_ref()
+            .ok_or_else(|| Error::NotFound("no intro secret".into()))?;
+        let mut intro_secret = [0u8; 16];
+        intro_secret.copy_from_slice(&hex_decode(secret)?);
+        Ok(pamp::ContactCode {
+            token: record.contact_token,
+            salt: record.token_salt,
+            intro_secret,
+        })
+    }
+
+    /// The intro mailbox token this account publishes in its locator
+    /// record (relay draft, "Intro mailbox").
+    fn intro_mailbox_token(&self) -> Result<[u8; 32]> {
+        let record = self.my_locator_record()?;
+        let home = record
+            .homes
+            .first()
+            .ok_or_else(|| Error::NotFound("no home in the locator record".into()))?;
+        Ok(home.intro_mailbox_token)
+    }
+
+    /// Creates the account's intro mailbox at its home, bound to this
+    /// device's capability, and registers the intro capability of the
+    /// live contact code under it (relay draft, "Intro mailbox"). A
+    /// first-contact deposit needs exactly that capability.
+    pub fn register_intro_mailbox(&mut self, transport: &dyn Transport) -> Result<[u8; 32]> {
+        self.ensure_home_pin(transport)?;
+        let token = self.intro_mailbox_token()?;
+        let home_id = self.pinned_home_id()?;
+        let record = self.my_locator_record()?;
+        let home = record
+            .homes
+            .first()
+            .ok_or_else(|| Error::NotFound("no home in the locator record".into()))?;
+        if home.home_id != home_id {
+            return Err(Error::Crypto(
+                "the locator record names another home than the pinned one".into(),
+            ));
+        }
+        let dev = self.device_capability()?;
+        transport.capability_issue(&token, 2, 0, &capability_hash(&dev), &dev)?;
+        let code = self.contact_code()?;
+        let cap = pamp::intro_cap(&code.intro_secret);
+        transport.capability_issue(&token, 1, 0, &capability_hash(&cap), &dev)?;
+        Ok(token)
+    }
+
+    /// Verifies a locator record and contact code received out of band:
+    /// the root signature over the record, the account identifier
+    /// against the root key (locator draft, "Schema" field 13), the
+    /// token against its salt (locator draft, "Contact token"), and
+    /// the home it names against the pinned one.
+    fn verify_locator_record(
+        &mut self,
+        record: &pamp::LocatorRecord,
+        code: &pamp::ContactCode,
+        transport: &dyn Transport,
+    ) -> Result<()> {
+        self.ensure_home_pin(transport)?;
+        let mut unsigned = record.clone();
+        unsigned.root_sig.clear();
+        let root = pamp::crypto::RootPublicKey::from_bytes(&record.root_pk)?;
+        pamp::crypto::root_verify(&root, &unsigned.encode()?, &record.root_sig)
+            .map_err(|_| Error::Crypto("the contact pack signature does not verify".into()))?;
+        if !record.check_account_id()? {
+            return Err(Error::Crypto(
+                "the contact pack's account identifier does not match its root key".into(),
+            ));
+        }
+        if !pamp::check_contact_token(&code.token, &record.account_id, &code.salt) {
+            return Err(Error::Crypto(
+                "the contact code does not match this account".into(),
+            ));
+        }
+        let home_id = self.pinned_home_id()?;
+        let home = record
+            .homes
+            .first()
+            .ok_or_else(|| Error::NotFound("no home in the contact pack".into()))?;
+        if home.home_id != home_id {
+            return Err(Error::Crypto("the contact pack names another home".into()));
+        }
+        Ok(())
+    }
+
+    /// Sends a first-contact message to the sender of a locator record
+    /// and contact code, through their intro mailbox (relay draft,
+    /// "Intro mailbox"; core draft, "Intro key" and "Key schedule").
+    /// The first message is the `FirstMessage` container: the clear
+    /// `session-init` map, with this side's epoch announcement in
+    /// field 7, and the sealed text. The deposit capability is the
+    /// intro capability of the contact code.
+    pub fn send_first_message(
+        &mut self,
+        record: &pamp::LocatorRecord,
+        code: &pamp::ContactCode,
+        text: &str,
+        transport: &dyn Transport,
+    ) -> Result<DepositAck> {
+        self.verify_locator_record(record, code, transport)?;
+        let peer: AccountId = record.account_id;
+        // Encapsulate to the recipient's intro key (core draft, "Intro
+        // key"); the unpaired first message rests on it alone.
+        let intro = &record.intro_key.intro_kem_pk;
+        let mut pk_bytes = Vec::with_capacity(intro.pk_x.len() + intro.pk_ml.len());
+        pk_bytes.extend_from_slice(&intro.pk_x);
+        pk_bytes.extend_from_slice(&intro.pk_ml);
+        let intro_pk = pamp::crypto::KemPublicKey::from_bytes(&pk_bytes)?;
+        let (ss_intro, ct_raw) = pamp::crypto::kem_encapsulate(&intro_pk)?;
+        let mut ct_x = [0u8; 56];
+        ct_x.copy_from_slice(&ct_raw[..56]);
+        let hybrid_ct = pamp::HybridKemCt {
+            ct_x,
+            ct_ml: ct_raw[56..].to_vec(),
+        };
+
+        // The session, and my ratchet KEM offer for later rekeys.
+        self.open_session(&peer, &ss_intro, &[0u8; 32])?;
+        let (ratchet_sk, ratchet_pk) = pamp::crypto::kem_keygen()?;
+        let ratchet_seed = ratchet_sk.to_seed();
+
+        // Register my session mailbox and issue the peer a deposit
+        // capability, announced with my epoch (relay draft, "The first
+        // message and the reply path").
+        self.register_session_mailbox(&peer, transport)?;
+        let my_cap = self.issue_deposit_capability(&peer, transport)?;
+        let home_id = self.pinned_home_id()?;
+        {
+            let session = self
+                .sessions
+                .get_mut(&hex_encode(&peer))
+                .ok_or_else(|| Error::NotFound("no session".into()))?;
+            let k_root: [u8; 64] = hex_decode(&session.k_root)?
+                .try_into()
+                .map_err(|_| Error::Crypto("root key size".into()))?;
+            session.ratchet_seed = Some(hex_encode(&ratchet_seed));
+            session.peer_mailbox_key = Some(hex_encode(&pamp::mailbox_key_epoch0(&k_root)));
+            session.peer_deposit_cap = None;
+            session.peer_epoch = Some(0);
+        }
+        let session = self
+            .sessions
+            .get(&hex_encode(&peer))
+            .ok_or_else(|| Error::NotFound("no session".into()))?;
+        let k_root: [u8; 64] = hex_decode(&session.k_root)?
+            .try_into()
+            .map_err(|_| Error::Crypto("root key size".into()))?;
+        let announcement = pamp::EpochAnnouncement {
+            epoch: 0,
+            mailbox_key: pamp::mailbox_key_epoch0(&k_root),
+            homes: vec![(home_id, my_cap)],
+        };
+        let me = self.identity.account_bytes()?;
+        let device = self.identity.device_bytes()?;
+        let init = pamp::SessionInit {
+            account_id: me,
+            device_id: device,
+            hybrid_kem_ct: hybrid_ct,
+            ratchet_pk: pamp::HybridKemPk {
+                pk_x: ratchet_pk.x,
+                pk_ml: ratchet_pk.ml,
+            },
+            psk_commit: None,
+            profile_id: 1,
+            epoch_announcement: Some(announcement),
+        };
+
+        // Seal the text under the new session and wrap it with the
+        // handshake map.
+        let envelope = self.seal_content(
+            &peer,
+            pamp::Content {
+                content_type: 1,
+                payload: text.as_bytes().to_vec(),
+                ttl_seconds: 0,
+                thread_id: 0,
+                parent_id: 0,
+            },
+        )?;
+        let fm = pamp::FirstMessage {
+            init,
+            sealed: envelope.body,
+        };
+        let intro_token = record
+            .homes
+            .first()
+            .ok_or_else(|| Error::NotFound("no home in the contact pack".into()))?
+            .intro_mailbox_token;
+        let body = fm.encode()?;
+        let env = pamp::Envelope {
+            mailbox_token: intro_token,
+            size_class: size_class(body.len()),
+            time_class: 0,
+            body,
+        };
+        let req = pamp::DepositRequest {
+            mailbox_token: intro_token,
+            capability: None,
+            envelope: env.clone(),
+        };
+        let cap = pamp::intro_cap(&code.intro_secret);
+        let ack = transport.deposit(&req, &cap)?;
+        self.verify_home_ack(&ack, &env.body, &intro_token)?;
+
+        // Delivered: pop the queued envelope and record the message.
+        self.outbox.pop();
+        self.messages.push(StoredMessage {
+            peer: hex_encode(&peer),
+            direction: "out".into(),
+            content_type: 1,
+            payload_hex: hex_encode(text.as_bytes()),
+            at: now_secs(),
+            parent_id: 0,
+        });
+        self.save()?;
+        Ok(ack)
+    }
+
+    /// Fetches the intro mailbox, accepts every first-contact message
+    /// and opens the sessions they establish (relay draft, "Intro
+    /// mailbox"). The peer's epoch announcement is stored, so replies
+    /// go to their session mailbox with the capability it issued.
+    /// Returns `(sender, text)` for each accepted first message.
+    pub fn receive_intro(&mut self, transport: &dyn Transport) -> Result<Vec<(AccountId, String)>> {
+        self.ensure_home_pin(transport)?;
+        let token = self.intro_mailbox_token()?;
+        let req = pamp::FetchRequest {
+            mailbox_token: token,
+            capability: None,
+            from_counter: 0,
+        };
+        let dev = self.device_capability()?;
+        let resp = transport.fetch(&req, &dev)?;
+        let mut out = Vec::new();
+        for fetched in resp.envelopes {
+            let fm = pamp::FirstMessage::decode(&fetched.envelope.body)?;
+            let sender: AccountId = fm.init.account_id;
+            // Decapsulate with this device's KEM key, which the record
+            // publishes as the intro key.
+            let sk = self.identity.device_kem_secret()?;
+            let mut ct = Vec::with_capacity(
+                fm.init.hybrid_kem_ct.ct_x.len() + fm.init.hybrid_kem_ct.ct_ml.len(),
+            );
+            ct.extend_from_slice(&fm.init.hybrid_kem_ct.ct_x);
+            ct.extend_from_slice(&fm.init.hybrid_kem_ct.ct_ml);
+            let ss_intro = pamp::crypto::kem_decapsulate(&sk, &ct)?;
+            self.open_session(&sender, &ss_intro, &[0u8; 32])?;
+            if let Some(ann) = &fm.init.epoch_announcement {
+                let session = self
+                    .sessions
+                    .get_mut(&hex_encode(&sender))
+                    .ok_or_else(|| Error::NotFound("no session".into()))?;
+                session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
+                session.peer_epoch = Some(ann.epoch);
+                if let Some((_, cap)) = ann.homes.first() {
+                    session.peer_deposit_cap = Some(hex_encode(cap));
+                }
+            }
+            // Open the sealed first content under the new session.
+            let mut env = fetched.envelope.clone();
+            env.body = fm.sealed.clone();
+            let content = self.open_envelope(&sender, &env)?;
+            self.messages.push(StoredMessage {
+                peer: hex_encode(&sender),
+                direction: "in".into(),
+                content_type: content.content_type,
+                payload_hex: hex_encode(&content.payload),
+                at: now_secs(),
+                parent_id: content.parent_id,
+            });
+            if content.content_type == 1 {
+                if let Ok(text) = String::from_utf8(content.payload.clone()) {
+                    out.push((sender, text));
+                }
+            }
+            transport.ack(&token, &dev, fetched.seq)?;
+        }
+        self.save()?;
+        Ok(out)
+    }
+
+    /// The deposit capability the peer issued for their mailbox, from
+    /// their epoch announcement: the capability replies deposit with.
+    pub fn peer_deposit_capability(&self, peer: &AccountId) -> Result<[u8; 32]> {
+        let session = self.session_of(peer)?;
+        let hex = session
+            .peer_deposit_cap
+            .as_ref()
+            .ok_or_else(|| Error::NotFound("the peer issued no deposit capability".into()))?;
+        hex_decode(hex)?
+            .try_into()
+            .map_err(|_| Error::Crypto("capability size".into()))
     }
 
     /// The deposit request for a queued envelope. The mailbox token is the
@@ -1188,17 +1538,28 @@ impl Client {
         Ok(())
     }
 
-    /// Builds this device's locator record, signed by the root key.
+    /// Builds this device's locator record, signed by the root key, and
+    /// generates the contact code that goes with it: the record's
+    /// token, its 16-byte salt (field 14) and a never-published intro
+    /// secret (locator draft, "Contact token"). The record is kept in
+    /// the store so the intro mailbox token can be read back; the
+    /// contact code is served by [`Self::contact_code`].
     pub fn locator(
-        &self,
+        &mut self,
         authority: &RootAuthority,
         version: u64,
         home: pamp::HomeEntry,
     ) -> Result<pamp::LocatorRecord> {
         use rand::RngCore;
         let kem_pk = self.identity.device_kem_public()?;
-        let mut contact_token = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut contact_token);
+        let mut token_salt = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut token_salt);
+        let mut intro_secret = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut intro_secret);
+        // The contact token is derived from the account identifier and
+        // the salt, never random (locator draft, "What it is").
+        let account_id = self.identity.account_bytes()?;
+        let contact_token = pamp::contact_token(&account_id, &token_salt);
         let roster = self.roster(authority, version)?;
         let mut record = pamp::LocatorRecord {
             effective_time: None,
@@ -1231,9 +1592,12 @@ impl Client {
             // verify the record; 14: the contact token's salt (locator
             // draft, "Schema" fields 13 and 14).
             root_pk: authority.public().to_bytes(),
-            token_salt: [0u8; 16],
+            token_salt,
         };
         record.root_sig = authority.sign(&record.encode()?);
+        self.intro_secret = Some(hex_encode(&intro_secret));
+        self.my_locator = Some(hex_encode(&record.encode()?));
+        self.save()?;
         Ok(record)
     }
 
