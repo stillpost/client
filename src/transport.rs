@@ -1,8 +1,15 @@
-//! Relay transport for PAMP over HTTPS.
+//! Relay transport for PAMP over HTTPS (https draft, "Operation
+//! paths").
 //!
 //! Every operation is a POST to `/pamp/v1/<op>` with deterministic CBOR
-//! bodies (draft-stillpost-pamp-https). The transport is blocking and
-//! keeps no state; the client owns the session and the outbox.
+//! bodies. The capability an operation needs travels in the
+//! `Authorization` header and never in the body; the binding defines no
+//! `X-Pamp-*` headers; a request body past the 1052672-byte frame
+//! ceiling is refused locally; and errors are the plain CBOR
+//! relay-error map, not an HTTP problem document.
+//!
+//! The transport is blocking and keeps no state; the client owns the
+//! session, the capabilities and the outbox.
 
 use std::io::Read;
 use std::time::Duration;
@@ -14,11 +21,18 @@ use pamp::{DepositRequest, Envelope, FetchRequest};
 
 use crate::client::{Error, Result};
 
-/// A deposit acknowledgement.
+/// The binding's frame ceiling: a 1 MiB envelope plus 4 KiB (https
+/// draft, the capabilities block).
+const MAX_FRAME: usize = 1_052_672;
+
+/// A deposit acknowledgement: `{1: seq, 2: sig, 3: time-bucket}`. The
+/// time bucket is returned so the sender can rebuild the exact signed
+/// input (relay draft, "deposit").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepositAck {
     pub seq: u64,
     pub sig: Vec<u8>,
+    pub time_bucket: u64,
 }
 
 /// One envelope returned by a fetch, with its server sequence number.
@@ -42,6 +56,27 @@ pub trait Transport {
     fn ack(&self, token: &[u8; 32], capability: &[u8], seq: u64) -> Result<()>;
     fn prekey_count(&self, capability: &[u8]) -> Result<u64>;
     fn mailbox_delete(&self, token: &[u8; 32], capability: &[u8]) -> Result<()>;
+
+    /// Registers the SHA-512/32 hash of a new capability under a
+    /// scope, bound to a mailbox token and an expiry (relay draft,
+    /// "capability-issue"). The issuer's device capability travels in
+    /// the header.
+    fn capability_issue(
+        &self,
+        _token: &[u8; 32],
+        _scope: u64,
+        _expiry: u64,
+        _hash: &[u8; 32],
+        _capability: &[u8],
+    ) -> Result<()> {
+        Err(Error::Transport("capability-issue not supported".into()))
+    }
+
+    /// Deletes a stored capability hash (relay draft,
+    /// "capability-revoke").
+    fn capability_revoke(&self, _hash: &[u8; 32], _capability: &[u8]) -> Result<()> {
+        Err(Error::Transport("capability-revoke not supported".into()))
+    }
 
     fn locator_resolve(&self, _contact_token: &[u8]) -> Result<Vec<u8>> {
         Err(Error::Transport("locator-resolve not supported".into()))
@@ -84,26 +119,30 @@ impl HttpTransport {
     }
 
     fn post(&self, op: &str, body: &[u8], capability: Option<&[u8]>) -> Result<Vec<u8>> {
+        if body.len() > MAX_FRAME {
+            return Err(Error::Transport(format!(
+                "frame of {} bytes exceeds the 1052672-byte ceiling",
+                body.len()
+            )));
+        }
         let url = format!("{}/pamp/v1/{}", self.base, op);
         let mut req = self
             .agent
             .post(&url)
             .set("Content-Type", "application/cbor")
-            .set("Accept", "application/cbor")
-            .set("X-Pamp-Client-Edition", "0");
+            .set("Accept", "application/cbor");
         if let Some(cap) = capability {
             req = req.set(
                 "Authorization",
                 &format!("PAMP {}", URL_SAFE_NO_PAD.encode(cap)),
             );
         }
-        let resp = req
-            .send_bytes(body)
-            .map_err(|e| Error::Transport(e.to_string()))?;
-        let status = resp.status();
-        if !(200..300).contains(&status) {
-            return Err(Error::Transport(format!("relay: HTTP {status}")));
-        }
+        let resp = req.send_bytes(body);
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(_, resp)) => return Err(relay_error(resp)),
+            Err(e) => return Err(Error::Transport(e.to_string())),
+        };
         let mut out = Vec::new();
         resp.into_reader().read_to_end(&mut out)?;
         Ok(out)
@@ -111,15 +150,46 @@ impl HttpTransport {
 
     fn get_raw(&self, path: &str) -> Result<Vec<u8>> {
         let url = format!("{}/pamp/v1/{}", self.base, path);
-        let resp = self
-            .agent
-            .get(&url)
-            .call()
-            .map_err(|e| Error::Transport(e.to_string()))?;
+        let resp = self.agent.get(&url).call();
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(_, resp)) => return Err(relay_error(resp)),
+            Err(e) => return Err(Error::Transport(e.to_string())),
+        };
         let mut out = Vec::new();
         resp.into_reader().read_to_end(&mut out)?;
         Ok(out)
     }
+}
+
+/// Reads a failed response as the plain CBOR relay-error map
+/// `{1: code, 2: title, 3: detail}` and surfaces it (https draft;
+/// envelope.cddl `relay-error`).
+fn relay_error(resp: ureq::Response) -> Error {
+    let status = resp.status();
+    let mut raw = Vec::new();
+    let _ = resp.into_reader().read_to_end(&mut raw);
+    if let Ok(v) = decode(&raw) {
+        if let Value::Map(m) = &v {
+            let find = |k: u64| {
+                m.iter()
+                    .find(|(kk, _)| *kk == Value::Uint(k))
+                    .map(|(_, vv)| vv.clone())
+            };
+            if let (Some(Value::Uint(code)), Some(title)) = (find(1), find(2)) {
+                let title = match title {
+                    Value::Text(t) => t,
+                    _ => return Error::Transport(format!("relay: HTTP {status}")),
+                };
+                let detail = match find(3) {
+                    Some(Value::Text(d)) => d,
+                    _ => String::new(),
+                };
+                return Error::Transport(format!("relay: {title} ({code}): {detail}"));
+            }
+        }
+    }
+    Error::Transport(format!("relay: HTTP {status}"))
 }
 
 impl Transport for HttpTransport {
@@ -129,21 +199,27 @@ impl Transport for HttpTransport {
         self.get_raw("home-key")
     }
 
-    fn deposit(&self, req: &DepositRequest, _capability: &[u8]) -> Result<DepositAck> {
-        let body = req.encode()?;
-        // The deposit capability is part of the request; the header must
-        // carry the same bytes, so take it from the request itself.
-        let out = self.post("deposit", &body, Some(&req.capability))?;
+    /// Deposits an envelope. The delivery capability travels in the
+    /// header; the body's optional capability field is omitted on the
+    /// wire (envelope.cddl `deposit-request`).
+    fn deposit(&self, req: &DepositRequest, capability: &[u8]) -> Result<DepositAck> {
+        let mut wire = req.clone();
+        wire.capability = None;
+        let body = wire.encode()?;
+        let out = self.post("deposit", &body, Some(capability))?;
         let v = decode(&out)?;
         let m = as_map(&v)?;
         Ok(DepositAck {
             seq: as_uint(get(m, 1)?)?,
             sig: as_bytes(get(m, 2)?)?.to_vec(),
+            time_bucket: as_uint(get(m, 3)?)?,
         })
     }
 
     fn fetch(&self, req: &FetchRequest, capability: &[u8]) -> Result<FetchResponse> {
-        let body = req.encode()?;
+        let mut wire = req.clone();
+        wire.capability = None;
+        let body = wire.encode()?;
         let out = self.post("fetch", &body, Some(capability))?;
         let v = decode(&out)?;
         let m = as_map(&v)?;
@@ -174,33 +250,67 @@ impl Transport for HttpTransport {
         })
     }
 
+    /// Acknowledges receipt. The device capability travels in the
+    /// header; the body is `{1: token, 3: seq}` (envelope.cddl
+    /// `ack-request`).
     fn ack(&self, token: &[u8; 32], capability: &[u8], seq: u64) -> Result<()> {
         let body = encode(&Value::Map(vec![
             (Value::Uint(1), Value::Bytes(token.to_vec())),
-            (Value::Uint(2), Value::Bytes(capability.to_vec())),
             (Value::Uint(3), Value::Uint(seq)),
         ]))?;
         self.post("ack", &body, Some(capability))?;
         Ok(())
     }
 
+    /// `prekey-count` is reserved in this revision: a draft-00 home
+    /// answers `not_found` (relay draft, "prekey-count"). Devices track
+    /// their own spool use (core document).
     fn prekey_count(&self, capability: &[u8]) -> Result<u64> {
-        let body = encode(&Value::Map(vec![(
-            Value::Uint(1),
-            Value::Bytes(capability.to_vec()),
-        )]))?;
-        let out = self.post("prekey-count", &body, Some(capability))?;
-        let v = decode(&out)?;
-        let m = as_map(&v)?;
-        Ok(as_uint(get(m, 1)?)?)
+        let body = encode(&Value::Map(Vec::new()))?;
+        let _ = self.post("prekey-count", &body, Some(capability))?;
+        Err(Error::Transport(
+            "prekey-count is reserved on draft-00 homes".into(),
+        ))
     }
 
     fn mailbox_delete(&self, token: &[u8; 32], capability: &[u8]) -> Result<()> {
-        let body = encode(&Value::Map(vec![
-            (Value::Uint(1), Value::Bytes(capability.to_vec())),
-            (Value::Uint(2), Value::Bytes(token.to_vec())),
-        ]))?;
+        let body = encode(&Value::Map(vec![(
+            Value::Uint(2),
+            Value::Bytes(token.to_vec()),
+        )]))?;
         self.post("mailbox-delete", &body, Some(capability))?;
+        Ok(())
+    }
+
+    /// capability-issue (relay draft, "capability-issue"): the body is
+    /// `{2: token, 3: scope, 4: expiry, 5: hash}`; the issuer's device
+    /// capability travels in the header.
+    fn capability_issue(
+        &self,
+        token: &[u8; 32],
+        scope: u64,
+        expiry: u64,
+        hash: &[u8; 32],
+        capability: &[u8],
+    ) -> Result<()> {
+        let body = encode(&Value::Map(vec![
+            (Value::Uint(2), Value::Bytes(token.to_vec())),
+            (Value::Uint(3), Value::Uint(scope)),
+            (Value::Uint(4), Value::Uint(expiry)),
+            (Value::Uint(5), Value::Bytes(hash.to_vec())),
+        ]))?;
+        self.post("capability-issue", &body, Some(capability))?;
+        Ok(())
+    }
+
+    /// capability-revoke (relay draft, "capability-revoke"): the body
+    /// is `{2: hash}`; the device capability travels in the header.
+    fn capability_revoke(&self, hash: &[u8; 32], capability: &[u8]) -> Result<()> {
+        let body = encode(&Value::Map(vec![(
+            Value::Uint(2),
+            Value::Bytes(hash.to_vec()),
+        )]))?;
+        self.post("capability-revoke", &body, Some(capability))?;
         Ok(())
     }
 
@@ -241,10 +351,12 @@ impl Transport for HttpTransport {
         Ok(as_bytes(get(m, 1)?)?.to_vec())
     }
 
+    /// push-subscribe: `{2: endpoint, 3: keys}` (envelope.cddl
+    /// `push-subscribe-request`).
     fn push_subscribe(&self, endpoint: &str, keys: &[u8], capability: &[u8]) -> Result<Vec<u8>> {
         let body = encode(&Value::Map(vec![
-            (Value::Uint(1), Value::Text(endpoint.to_string())),
-            (Value::Uint(2), Value::Bytes(keys.to_vec())),
+            (Value::Uint(2), Value::Text(endpoint.to_string())),
+            (Value::Uint(3), Value::Bytes(keys.to_vec())),
         ]))?;
         let out = self.post("push-subscribe", &body, Some(capability))?;
         let v = decode(&out)?;

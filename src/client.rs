@@ -15,7 +15,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use pamp::crypto::RootPublicKey;
-use pamp::{AccountId, DepositRequest, Envelope, FetchRequest, KeySchedule, key_schedule};
+use pamp::{
+    AccountId, DepositRequest, Envelope, FetchRequest, KeySchedule, RecipientId, key_schedule,
+    mailbox_key_epoch0, mailbox_token as session_token,
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
@@ -306,6 +309,11 @@ struct State {
     /// edition-0 home are accepted; a present signature must verify.
     #[serde(default)]
     pinned_home_key: Option<String>,
+    /// This device's capability, as hex: 32 random bytes generated once,
+    /// used to register and fetch this account's mailboxes (relay draft,
+    /// "capability-issue", device scope).
+    #[serde(default)]
+    device_capability: Option<String>,
 }
 
 /// A Stillpost client.
@@ -320,6 +328,8 @@ pub struct Client {
     pub messages: Vec<StoredMessage>,
     /// The home signing key this client pinned, as hex.
     pub pinned_home_key: Option<String>,
+    /// This device's capability, as hex.
+    pub device_capability: Option<String>,
 }
 
 impl Client {
@@ -344,6 +354,7 @@ impl Client {
             channel_posts: Vec::new(),
             messages: Vec::new(),
             pinned_home_key: None,
+            device_capability: None,
         };
         client.save()?;
         Ok(client)
@@ -372,6 +383,7 @@ impl Client {
             channel_posts: state.channel_posts,
             messages: state.messages,
             pinned_home_key: state.pinned_home_key,
+            device_capability: state.device_capability,
         };
         if !client.identity.has_keys() {
             return Err(Error::Crypto(
@@ -403,6 +415,7 @@ impl Client {
             channel_posts: self.channel_posts.clone(),
             messages: self.messages.clone(),
             pinned_home_key: self.pinned_home_key.clone(),
+            device_capability: self.device_capability.clone(),
         }
     }
 
@@ -516,8 +529,7 @@ impl Client {
         body.extend_from_slice(&nonce);
         body.extend_from_slice(&ciphertext);
 
-        let me = self.identity.account_bytes()?;
-        let mailbox_token = mailbox_token(peer, &me);
+        let mailbox_token = provisional_mailbox_token(peer);
         let envelope = Envelope {
             mailbox_token,
             size_class: size_class(body.len()),
@@ -642,6 +654,124 @@ impl Client {
         self.save()
     }
 
+    /// This device's capability: 32 random bytes generated once and
+    /// persisted (relay draft, "capability-issue", device scope).
+    pub fn device_capability(&mut self) -> Result<[u8; 32]> {
+        if let Some(hex) = &self.device_capability {
+            let b = hex_decode(hex)?;
+            return b
+                .try_into()
+                .map_err(|_| Error::Crypto("capability size".into()));
+        }
+        let mut cap = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut cap);
+        self.device_capability = Some(hex_encode(&cap));
+        self.save()?;
+        Ok(cap)
+    }
+
+    /// Pins the home's signing key on first use and refuses, loudly,
+    /// any home whose key differs from the pin, before any ciphertext
+    /// is deposited with it.
+    fn ensure_home_pin(&mut self, transport: &dyn Transport) -> Result<()> {
+        let pk = transport.home_key()?;
+        let hex = hex_encode(&pk);
+        match &self.pinned_home_key {
+            None => {
+                self.pinned_home_key = Some(hex);
+                self.save()?;
+                Ok(())
+            }
+            Some(pinned) if pinned == &hex => Ok(()),
+            Some(_) => Err(Error::Crypto(
+                "home key pin break: this home's key differs from the pinned one".into(),
+            )),
+        }
+    }
+
+    /// The home id of the pinned key, as the token derivation and the
+    /// signed ack input use it: SHA-512 of the canonical public key
+    /// encoding, cut to 32.
+    fn pinned_home_id(&self) -> Result<[u8; 32]> {
+        let hex = self
+            .pinned_home_key
+            .as_ref()
+            .ok_or_else(|| Error::NotFound("no pinned home key".into()))?;
+        let pk = hex_decode(hex)?;
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&Sha512::digest(&pk)[..32]);
+        Ok(id)
+    }
+
+    fn session_of(&self, peer: &AccountId) -> Result<&Session> {
+        self.sessions
+            .get(&hex_encode(peer))
+            .ok_or_else(|| Error::NotFound("no session with this peer".into()))
+    }
+
+    /// The draft-00 session mailbox token at epoch 0, keyed by the
+    /// session's root key, with `recipient` naming the side that fetches
+    /// the mailbox, so each direction of a session has its own token
+    /// (relay draft, "Mailbox token").
+    fn session_mailbox(&self, peer: &AccountId, recipient: &AccountId) -> Result<[u8; 32]> {
+        let session = self.session_of(peer)?;
+        let k_root: [u8; 64] = hex_decode(&session.k_root)?
+            .try_into()
+            .map_err(|_| Error::Crypto("root key size".into()))?;
+        let k_mbox = mailbox_key_epoch0(&k_root);
+        let home_id = self.pinned_home_id()?;
+        Ok(session_token(
+            &k_mbox,
+            &RecipientId::Account(*recipient),
+            &home_id,
+            0,
+        ))
+    }
+
+    /// The token of the PEER's receiving mailbox for the session.
+    fn peer_mailbox_token(&self, peer: &AccountId) -> Result<[u8; 32]> {
+        self.session_mailbox(peer, peer)
+    }
+
+    /// The token of MY receiving mailbox for the session with `peer`.
+    fn my_mailbox_token(&self, peer: &AccountId) -> Result<[u8; 32]> {
+        let me = self.identity.account_bytes()?;
+        self.session_mailbox(peer, &me)
+    }
+
+    /// Creates the mailbox this device fetches for the session with
+    /// `peer`, bound to this device's capability (relay draft,
+    /// "capability-issue": first claim wins, so the recipient creates
+    /// each mailbox before announcing its epoch).
+    pub fn register_session_mailbox(
+        &mut self,
+        peer: &AccountId,
+        transport: &dyn Transport,
+    ) -> Result<()> {
+        self.ensure_home_pin(transport)?;
+        let token = self.my_mailbox_token(peer)?;
+        let dev = self.device_capability()?;
+        transport.capability_issue(&token, 2, 0, &capability_hash(&dev), &dev)
+    }
+
+    /// Issues a deposit capability for the session mailbox this device
+    /// fetches with `peer`, and returns the raw capability to hand to
+    /// the peer out of band (relay draft, "capability-issue", deposit
+    /// scope). The home stores only its hash.
+    pub fn issue_deposit_capability(
+        &mut self,
+        peer: &AccountId,
+        transport: &dyn Transport,
+    ) -> Result<[u8; 32]> {
+        self.ensure_home_pin(transport)?;
+        let token = self.my_mailbox_token(peer)?;
+        let dev = self.device_capability()?;
+        let mut cap = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut cap);
+        transport.capability_issue(&token, 1, 0, &capability_hash(&cap), &dev)?;
+        Ok(cap)
+    }
+
     /// The deposit request for a queued envelope. The mailbox token is the
     /// same one the envelope carries, so an ack can find it again.
     pub fn deposit_request(&self, item: &OutboxItem) -> Result<DepositRequest> {
@@ -649,13 +779,13 @@ impl Client {
         let peer: AccountId = peer
             .try_into()
             .map_err(|_| Error::Crypto("peer account id size".into()))?;
-        let me = self.identity.account_bytes()?;
         let mut envelope = Envelope::decode(&hex_decode(&item.envelope_hex)?)?;
-        let token = mailbox_token(&peer, &me);
+        let token = self.peer_mailbox_token(&peer)?;
         envelope.mailbox_token = token;
+        // The HTTPS binding carries the capability in the header only.
         Ok(DepositRequest {
             mailbox_token: token,
-            capability: capability_for(&token),
+            capability: None,
             envelope,
         })
     }
@@ -664,11 +794,11 @@ impl Client {
     /// Each peer has its own token, so one sender cannot fill, read or
     /// acknowledge another sender's queue.
     pub fn fetch_request(&self, peer: &AccountId, from_counter: u64) -> Result<FetchRequest> {
-        let me = self.identity.account_bytes()?;
-        let token = mailbox_token(&me, peer);
+        let token = self.my_mailbox_token(peer)?;
         Ok(FetchRequest {
             mailbox_token: token,
-            capability: capability_for(&token),
+            // The HTTPS binding carries the capability in the header only.
+            capability: None,
             from_counter,
         })
     }
@@ -724,12 +854,15 @@ impl Client {
             .last()
             .cloned()
             .ok_or_else(|| Error::NotFound("outbox".into()))?;
+        // Pin the home's key, and refuse a home that differs from the
+        // pin, before any ciphertext is deposited with it.
+        self.ensure_home_pin(transport)?;
         let req = self.deposit_request(&item)?;
         let ack = transport.deposit(&req, capability)?;
         // Verify the home's signature before the send counts as sent. A pin
         // break leaves the message in the outbox so it can go to another
         // home.
-        self.verify_home_ack(transport, &ack, &req.envelope.body)?;
+        self.verify_home_ack(&ack, &req.envelope.body, &req.mailbox_token)?;
         self.outbox.pop();
         self.messages.push(StoredMessage {
             peer: hex_encode(peer),
@@ -860,45 +993,42 @@ impl Client {
         self.send_content(peer, 1, text.as_bytes(), transport, capability)
     }
 
-    /// Verifies a signed deposit acknowledgement. An empty `sig` is an
-    /// edition-0 home and passes. Otherwise the home key is pinned on first
-    /// sight and every later signature is checked against the pin; a
-    /// mismatch is a pin break and fails loudly.
+    /// Verifies a signed deposit acknowledgement against the pinned home
+    /// key. An empty `sig` passes. The ack returns the time bucket it
+    /// signed, so the six-field input is rebuilt exactly, including the
+    /// mailbox commitment (relay draft, "deposit").
     fn verify_home_ack(
-        &mut self,
-        transport: &dyn Transport,
+        &self,
         ack: &DepositAck,
         envelope_body: &[u8],
+        mailbox_token: &[u8; 32],
     ) -> Result<()> {
         if ack.sig.is_empty() {
             return Ok(());
         }
-        let pinned = match &self.pinned_home_key {
-            Some(hex) => hex.clone(),
-            None => {
-                let pk = transport.home_key()?;
-                let hex = hex_encode(&pk);
-                self.pinned_home_key = Some(hex.clone());
-                self.save()?;
-                hex
-            }
-        };
-        let pk_bytes = hex_decode(&pinned)?;
+        let pinned = self
+            .pinned_home_key
+            .as_ref()
+            .ok_or_else(|| Error::NotFound("no pinned home key".into()))?;
+        let pk_bytes = hex_decode(pinned)?;
         let pk = pamp::crypto::RootPublicKey::from_bytes(&pk_bytes)?;
-        let digest = Sha512::digest(&pk_bytes);
         let mut home_id = [0u8; 32];
-        home_id.copy_from_slice(&digest[..32]);
-        let minute = now_secs() / 60;
-        for bucket in [minute.saturating_sub(1), minute, minute + 1] {
-            let input = ack_input(&home_id, ack.seq, envelope_body, bucket);
-            if pamp::crypto::root_verify(&pk, &input, &ack.sig).is_ok() {
-                return Ok(());
-            }
+        home_id.copy_from_slice(&Sha512::digest(&pk_bytes)[..32]);
+        let input = pamp::ack_input(
+            &home_id,
+            ack.seq,
+            envelope_body,
+            ack.time_bucket,
+            mailbox_token,
+        )?;
+        if pamp::crypto::root_verify(&pk, &input, &ack.sig).is_ok() {
+            Ok(())
+        } else {
+            Err(Error::Crypto(
+                "home key pin break: the acknowledgement does not verify against the pinned home key"
+                    .into(),
+            ))
         }
-        Err(Error::Crypto(
-            "home key pin break: the acknowledgement does not verify against the pinned home key"
-                .into(),
-        ))
     }
 
     /// Fetches, opens, and acknowledges every message from a peer.
@@ -906,11 +1036,11 @@ impl Client {
         &mut self,
         peer: &AccountId,
         transport: &dyn Transport,
-        _capability: &[u8],
+        capability: &[u8],
     ) -> Result<Vec<String>> {
+        self.ensure_home_pin(transport)?;
         let req = self.fetch_request(peer, 0)?;
-        let capability = capability_for(&req.mailbox_token);
-        let resp = transport.fetch(&req, &capability)?;
+        let resp = transport.fetch(&req, capability)?;
         let mut out = Vec::new();
         for fetched in resp.envelopes {
             let content = self.open_envelope(peer, &fetched.envelope)?;
@@ -927,7 +1057,7 @@ impl Client {
                     out.push(text);
                 }
             }
-            transport.ack(&req.mailbox_token, &capability, fetched.seq)?;
+            transport.ack(&req.mailbox_token, capability, fetched.seq)?;
         }
         self.save()?;
         Ok(out)
@@ -1092,10 +1222,16 @@ impl Client {
                 consistency: Vec::new(),
                 vrf_output: Vec::new(),
                 witness_sigs: Vec::new(),
+                vrf_proof: Vec::new(),
             },
             roster,
             signer: 0,
             signer_device: None,
+            // 13: the root public key, so a first-contact sender can
+            // verify the record; 14: the contact token's salt (locator
+            // draft, "Schema" fields 13 and 14).
+            root_pk: authority.public().to_bytes(),
+            token_salt: [0u8; 16],
         };
         record.root_sig = authority.sign(&record.encode()?);
         Ok(record)
@@ -1218,12 +1354,19 @@ impl Client {
     }
 }
 
-/// The signed deposit acknowledgement input, per the relay draft:
-/// `{1: "pamp/ack/1", 2: seq, 3: envelope-hash, 4: home-id, 5: time-bucket}`,
-/// deterministically encoded. The relay computes the same bytes; the two
-/// test suites cross-check the implementations byte for byte.
-pub fn ack_input(home_id: &[u8; 32], seq: u64, envelope: &[u8], bucket: u64) -> Vec<u8> {
-    pamp::ack_input(home_id, seq, envelope, bucket).expect("ack input encodes")
+/// The signed deposit acknowledgement input, per the relay draft's
+/// "deposit" section: the six-field map including the mailbox
+/// commitment, deterministically encoded. The relay computes the same
+/// bytes; the test suites cross-check the implementations byte for
+/// byte.
+pub fn ack_input(
+    home_id: &[u8; 32],
+    seq: u64,
+    envelope: &[u8],
+    bucket: u64,
+    mailbox_token: &[u8; 32],
+) -> Vec<u8> {
+    pamp::ack_input(home_id, seq, envelope, bucket, mailbox_token).expect("ack input encodes")
 }
 
 fn now_secs() -> u64 {
@@ -1237,27 +1380,29 @@ fn state_path(dir: &Path) -> PathBuf {
     dir.join("client.json")
 }
 
-/// One mailbox per pair: the recipient and the sender both derive it, and
-/// no other pair shares it. The draft adds a home id and an epoch, which
-/// the client does not have yet; the label and length stay the same.
-fn mailbox_token(recipient: &AccountId, sender: &AccountId) -> [u8; 32] {
-    let mut h = sha2::Sha512::new();
-    h.update(b"pamp/mailbox/1");
-    h.update(recipient);
-    h.update(sender);
+/// A provisional mailbox token used when an envelope is sealed offline.
+/// The deposit request replaces it with the draft-00 session token once
+/// the home is pinned, so nothing is ever deposited under it.
+fn provisional_mailbox_token(peer: &AccountId) -> [u8; 32] {
+    let mut h = Sha512::new();
+    h.update(b"pamp/mailbox/provisional/1");
+    h.update(peer);
     let out = h.finalize();
     let mut token = [0u8; 32];
     token.copy_from_slice(&out[..32]);
     token
 }
 
-/// The deposit capability for one mailbox. Both sides derive it from the
-/// mailbox token, so they always hold the same bytes.
-fn capability_for(mailbox_token: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"pamp/deposit/1");
-    h.update(mailbox_token);
-    h.finalize().into()
+/// The stored form of a capability on the home: SHA-512 cut to 32 (relay
+/// draft, "capability-issue"). The home never holds the capability
+/// itself, only this hash.
+fn capability_hash(cap: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha512::new();
+    h.update(cap);
+    let out = h.finalize();
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&out[..32]);
+    hash
 }
 
 fn size_class(len: usize) -> u64 {

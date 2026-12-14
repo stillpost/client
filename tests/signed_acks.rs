@@ -1,6 +1,7 @@
 //! Client-side pin and verify of signed deposit acknowledgements. The
-//! first signed ack pins the home key; every later ack must verify
-//! against the pin, and a different home key is a loud pin break.
+//! first deposit pins the home key; every later one must verify against
+//! the pin with the exact returned time bucket, and a different home
+//! key is a loud pin break, refused before any ciphertext is deposited.
 
 use stillpost_client::{Client, Config, HttpTransport};
 
@@ -31,17 +32,23 @@ async fn client_pins_and_verifies_then_refuses_a_pin_break() {
     let (url_b, _b) = spawn_relay(&SEED_B).await;
 
     let (mut alice, base) = temp_client("alice");
-    let (mut _bob, _bob_base) = temp_client("bob");
+    let (mut bob, _bob_base) = temp_client("bob");
 
-    let bob_id = _bob.account_id().unwrap();
+    let bob_id = bob.account_id().unwrap();
     let alice_id = alice.account_id().unwrap();
     let intro = [7u8; 64];
     let psk = [0u8; 32];
     alice.open_session(&bob_id, &intro, &psk).unwrap();
-    _bob.open_session(&alice_id, &intro, &psk).unwrap();
+    bob.open_session(&alice_id, &intro, &psk).unwrap();
 
-    let cap = [3u8; 32];
     let transport = HttpTransport::new(&url_a);
+    // Bob creates the mailbox he fetches for this session and issues
+    // Alice a deposit capability for it, out of band (relay draft,
+    // "capability-issue").
+    bob.register_session_mailbox(&alice_id, &transport).unwrap();
+    let cap = bob.issue_deposit_capability(&alice_id, &transport).unwrap();
+
+    // First deposit: a fresh sequence and a verifiable receipt.
     let ack = alice
         .send_text(&bob_id, "first through home a", &transport, &cap)
         .unwrap();
@@ -57,7 +64,8 @@ async fn client_pins_and_verifies_then_refuses_a_pin_break() {
         .unwrap();
 
     // A different home under the same URL shape is a pin break: loud
-    // refusal, and the message stays in the outbox.
+    // refusal before any ciphertext is deposited, and the message stays
+    // in the outbox.
     let evil = HttpTransport::new(&url_b);
     let err = alice
         .send_text(&bob_id, "to the impostor", &evil, &cap)

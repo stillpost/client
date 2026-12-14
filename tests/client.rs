@@ -22,9 +22,10 @@ impl Transport for Mock {
         list.push((seq, req.envelope.clone()));
         Ok(DepositAck {
             seq,
-            // An edition-0 home with no published signing key: the client
-            // accepts an empty signature.
+            // A home with no published signing key: the client accepts an
+            // empty signature.
             sig: Vec::new(),
+            time_bucket: 0,
         })
     }
 
@@ -75,6 +76,11 @@ impl Transport for Mock {
         self.boxes.borrow_mut().remove(token);
         Ok(())
     }
+
+    fn home_key(&self) -> stillpost_client::client::Result<Vec<u8>> {
+        // A fixed pretend home key so the mock can pin it.
+        Ok(vec![0x5a; 100])
+    }
 }
 
 #[test]
@@ -102,8 +108,10 @@ fn roster_locator_backup_sync_and_search() {
 
     let home = stillpost_client::protocol::HomeEntry {
         url: "https://relay.example".into(),
-        home_pk: vec![1; 32],
+        home_id: [1; 32],
         bearer_profile: 1,
+        turn_url: String::new(),
+        intro_mailbox_token: [2; 32],
     };
     let locator = alice.locator(&authority, 1, home).unwrap();
     let mut unsigned = locator.clone();
