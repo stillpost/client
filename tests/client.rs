@@ -114,14 +114,26 @@ fn roster_locator_backup_sync_and_search() {
         intro_mailbox_token: [2; 32],
     };
     let locator = alice.locator(&authority, 1, home).unwrap();
-    let mut unsigned = locator.clone();
-    unsigned.root_sig.clear();
+    // Field 8 covers the draft's field set, not fields 8 and 9 (locator
+    // draft, "Signing"), so the log can fill the proof in.
     stillpost_client::protocol::crypto::root_verify(
         &root,
-        &unsigned.encode().unwrap(),
+        &locator.signed_bytes().unwrap(),
         &locator.root_sig,
     )
     .unwrap();
+    locator.verify_signature(locator.issued_at).unwrap();
+    let mut whole = locator.clone();
+    whole.root_sig.clear();
+    assert!(
+        stillpost_client::protocol::crypto::root_verify(
+            &root,
+            &whole.encode().unwrap(),
+            &locator.root_sig
+        )
+        .is_err(),
+        "the whole-record encoding is not the signed input"
+    );
 
     let backup = alice.backup("a strong password").unwrap();
     let (mut restored, _phrase) =

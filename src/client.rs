@@ -399,6 +399,21 @@ struct State {
     /// (relay draft, "Homes, two of them").
     #[serde(default)]
     second_home_key: Option<String>,
+    /// The newest transparency-log head seen at each home, by home id
+    /// hex: `(size, root hex)`. A later head must extend it (locator
+    /// draft, "Key transparency"; the consistency proof).
+    #[serde(default)]
+    kt_heads: BTreeMap<String, (u64, String)>,
+}
+
+/// A locator record found through the transparency log, verified, and
+/// any staged update the log holds for it.
+#[derive(Clone, Debug)]
+pub struct Lookup {
+    pub record: pamp::LocatorRecord,
+    /// A merged update whose effective time is still ahead: show
+    /// "locator change pending".
+    pub staged: Option<pamp::LocatorRecord>,
 }
 
 /// A Stillpost client.
@@ -421,6 +436,8 @@ pub struct Client {
     pub my_locator: Option<String>,
     /// The second home's signing key, as hex.
     pub second_home_key: Option<String>,
+    /// The newest log head seen at each home: `(size, root hex)`.
+    pub kt_heads: BTreeMap<String, (u64, String)>,
 }
 
 impl Client {
@@ -449,6 +466,7 @@ impl Client {
             intro_secret: None,
             my_locator: None,
             second_home_key: None,
+            kt_heads: BTreeMap::new(),
         };
         client.save()?;
         Ok(client)
@@ -481,6 +499,7 @@ impl Client {
             intro_secret: state.intro_secret,
             my_locator: state.my_locator,
             second_home_key: state.second_home_key,
+            kt_heads: state.kt_heads,
         };
         if !client.identity.has_keys() {
             return Err(Error::Crypto(
@@ -516,6 +535,7 @@ impl Client {
             intro_secret: self.intro_secret.clone(),
             my_locator: self.my_locator.clone(),
             second_home_key: self.second_home_key.clone(),
+            kt_heads: self.kt_heads.clone(),
         }
     }
 
@@ -1262,16 +1282,12 @@ impl Client {
         transport: &dyn Transport,
     ) -> Result<()> {
         self.ensure_home_pin(transport)?;
-        let mut unsigned = record.clone();
-        unsigned.root_sig.clear();
-        let root = pamp::crypto::RootPublicKey::from_bytes(&record.root_pk)?;
-        pamp::crypto::root_verify(&root, &unsigned.encode()?, &record.root_sig)
-            .map_err(|_| Error::Crypto("the contact pack signature does not verify".into()))?;
-        if !record.check_account_id()? {
-            return Err(Error::Crypto(
-                "the contact pack's account identifier does not match its root key".into(),
-            ));
-        }
+        // The signer rules: account id against field 13, the roster's
+        // root signature, the device list against the roster, and field
+        // 8 over the draft's signed field set (locator draft, "Signing").
+        record
+            .verify_signature(now_secs())
+            .map_err(|e| Error::Crypto(format!("the locator record does not verify: {e}")))?;
         if !pamp::check_contact_token(&code.token, &record.account_id, &code.salt) {
             return Err(Error::Crypto(
                 "the contact code does not match this account".into(),
@@ -2149,23 +2165,127 @@ impl Client {
         Ok(roster)
     }
 
-    /// Publishes a locator record at the relay.
+    /// Publishes this account's locator record (built by
+    /// [`Self::locator`] or [`Self::locator2`]) to the log behind each
+    /// home (relay draft, "locator-publish"). The answer names the tree
+    /// size the record will appear at and when its merge delay ends;
+    /// the record is not published until a later [`Self::lookup`] sees
+    /// it in a head this client trusts.
     pub fn publish_locator(
-        &self,
-        record: &pamp::LocatorRecord,
+        &mut self,
         transport: &dyn Transport,
-        proof: &[u8],
-    ) -> Result<Vec<u8>> {
-        transport.locator_publish(&record.encode()?, &record.root_sig, proof)
+    ) -> Result<Vec<pamp::LocatorPublishResponse>> {
+        let hex = self
+            .my_locator
+            .clone()
+            .ok_or_else(|| Error::NotFound("no locator record to publish".into()))?;
+        let record = pamp::LocatorRecord::decode(&hex_decode(&hex)?)?;
+        self.ensure_home_pin(transport)?;
+        let mut out = vec![transport.locator_publish(&record)?];
+        if let Some(t_b) = self.second_transport() {
+            self.ensure_second_pin(&t_b)?;
+            out.push(t_b.locator_publish(&record)?);
+        }
+        Ok(out)
     }
 
-    /// Resolves a contact token to a locator label.
-    pub fn resolve_contact(
-        &self,
-        contact_token: &[u8],
+    /// Finds the account behind a contact code through the transparency
+    /// log of the pinned home (relay draft, "locator-resolve" and
+    /// "locator-get"; locator draft, "Key transparency proof"). Every
+    /// check runs before any field is used:
+    ///
+    /// 1. both heads carry the home's signature, under the pinned key
+    ///    (the home is the log operator and its own single witness in
+    ///    this reference);
+    /// 2. the head extends the newest head this client saw at the home,
+    ///    by a consistency proof, and is then remembered;
+    /// 3. the record is in the log: its rebuilt leaf has a valid
+    ///    inclusion proof under the head, at the account's label;
+    /// 4. the record verifies under the signer rules;
+    /// 5. the label is the one the token resolved to, and the contact
+    ///    code's token and salt bind to the account.
+    ///
+    /// A staged update, when the log holds one, passes the same checks
+    /// and comes back for the caller to show as "locator change
+    /// pending" (locator draft, "Staged updates and the veto window").
+    pub fn lookup(
+        &mut self,
+        code: &pamp::ContactCode,
         transport: &dyn Transport,
-    ) -> Result<Vec<u8>> {
-        transport.locator_resolve(contact_token)
+    ) -> Result<Lookup> {
+        self.ensure_home_pin(transport)?;
+        let log_key = pamp::crypto::RootPublicKey::from_bytes(&hex_decode(
+            self.pinned_home_key
+                .as_ref()
+                .ok_or_else(|| Error::NotFound("no pinned home key".into()))?,
+        )?)?;
+        let home = hex_encode(&self.pinned_home_id()?);
+        let remembered = match self.kt_heads.get(&home) {
+            Some((size, root)) => {
+                let root: [u8; 32] = hex_decode(root)?
+                    .try_into()
+                    .map_err(|_| Error::Crypto("a remembered log root is malformed".into()))?;
+                Some((*size, root))
+            }
+            None => None,
+        };
+
+        let resolved = transport.locator_resolve(&code.token)?;
+        resolved.head.verify(&log_key)?;
+        let resp = transport.locator_get(&pamp::LocatorGetRequest {
+            label: resolved.label,
+            include_proof: true,
+            known_size: remembered.map(|(size, _)| size),
+        })?;
+        resp.head.verify(&log_key)?;
+        if resp.head.head.size < resolved.head.head.size {
+            return Err(Error::Crypto(
+                "the log moved backwards between calls".into(),
+            ));
+        }
+        let check = |record: &pamp::LocatorRecord| -> Result<()> {
+            pamp::verify_locator_proof(record, &resp.head.head, remembered)?;
+            record
+                .verify_signature(now_secs())
+                .map_err(|e| Error::Crypto(format!("the locator record does not verify: {e}")))?;
+            if pamp::kt_label(&record.account_id) != resolved.label {
+                return Err(Error::Crypto("the record belongs to another label".into()));
+            }
+            Ok(())
+        };
+        check(&resp.record)?;
+        if let Some(staged) = &resp.staged {
+            check(staged)?;
+        }
+        if !pamp::check_contact_token(&code.token, &resp.record.account_id, &code.salt) {
+            return Err(Error::Crypto(
+                "the contact code does not match this account".into(),
+            ));
+        }
+        self.kt_heads.insert(
+            home,
+            (resp.head.head.size, hex_encode(&resp.head.head.root)),
+        );
+        self.save()?;
+        Ok(Lookup {
+            record: resp.record,
+            staged: resp.staged,
+        })
+    }
+
+    /// First contact through the log: [`Self::lookup`], then
+    /// [`Self::send_first_message`] to the verified record. This is the
+    /// compliant path; handing `send_first_message` a record received
+    /// out of band skips the transparency checks.
+    pub fn first_contact(
+        &mut self,
+        code: &pamp::ContactCode,
+        text: &str,
+        transport: &dyn Transport,
+    ) -> Result<(Lookup, DepositAck)> {
+        let found = self.lookup(code, transport)?;
+        let ack = self.send_first_message(&found.record, code, text, transport)?;
+        Ok((found, ack))
     }
 
     /// Signs a device revocation. `flavour` is 1 (retired) or 2
@@ -2244,7 +2364,22 @@ impl Client {
         version: u64,
         home: pamp::HomeEntry,
     ) -> Result<pamp::LocatorRecord> {
-        self.locator_homes(authority, version, vec![home])
+        self.locator_homes(authority, version, vec![home], None)
+    }
+
+    /// Builds a staged locator update: field 12 set to `effective_at`.
+    /// Homes keep serving the current record until that time, and the
+    /// account's devices see the change as pending and may veto it with
+    /// a higher version effective no later (locator draft, "Staged
+    /// updates and the veto window").
+    pub fn locator_staged(
+        &mut self,
+        authority: &RootAuthority,
+        version: u64,
+        home: pamp::HomeEntry,
+        effective_at: u64,
+    ) -> Result<pamp::LocatorRecord> {
+        self.locator_homes(authority, version, vec![home], Some(effective_at))
     }
 
     /// Builds the locator record with TWO homes, as the relay draft
@@ -2257,7 +2392,7 @@ impl Client {
         home_a: pamp::HomeEntry,
         home_b: pamp::HomeEntry,
     ) -> Result<pamp::LocatorRecord> {
-        self.locator_homes(authority, version, vec![home_a, home_b])
+        self.locator_homes(authority, version, vec![home_a, home_b], None)
     }
 
     fn locator_homes(
@@ -2265,6 +2400,7 @@ impl Client {
         authority: &RootAuthority,
         version: u64,
         homes: Vec<pamp::HomeEntry>,
+        effective_time: Option<u64>,
     ) -> Result<pamp::LocatorRecord> {
         use rand::RngCore;
         let kem_pk = self.identity.device_kem_public()?;
@@ -2278,7 +2414,7 @@ impl Client {
         let contact_token = pamp::contact_token(&account_id, &token_salt);
         let roster = self.roster(authority, version)?;
         let mut record = pamp::LocatorRecord {
-            effective_time: None,
+            effective_time,
             account_id: self.identity.account_bytes()?,
             version,
             devices: vec![self.identity.device_bytes()?],
@@ -2310,7 +2446,10 @@ impl Client {
             root_pk: authority.public().to_bytes(),
             token_salt,
         };
-        record.root_sig = authority.sign(&record.encode()?);
+        // Field 8 signs fields 1-7, 10, 11, 13, 14 (and 12 when set),
+        // never field 9: the log fills the proof in later (locator
+        // draft, "Signing").
+        record.root_sig = authority.sign(&record.signed_bytes()?);
         self.intro_secret = Some(hex_encode(&intro_secret));
         self.my_locator = Some(hex_encode(&record.encode()?));
         self.save()?;

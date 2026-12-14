@@ -78,15 +78,21 @@ pub trait Transport {
         Err(Error::Transport("capability-revoke not supported".into()))
     }
 
-    fn locator_resolve(&self, _contact_token: &[u8]) -> Result<Vec<u8>> {
+    /// locator-resolve (relay draft): a contact token to a label.
+    fn locator_resolve(&self, _contact_token: &[u8; 32]) -> Result<pamp::LocatorResolveResponse> {
         Err(Error::Transport("locator-resolve not supported".into()))
     }
 
-    fn locator_get(&self, _vrf_label: &[u8], _include_proof: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+    /// locator-get (relay draft): the record, its proof and the head.
+    fn locator_get(&self, _req: &pamp::LocatorGetRequest) -> Result<pamp::LocatorGetResponse> {
         Err(Error::Transport("locator-get not supported".into()))
     }
 
-    fn locator_publish(&self, _record: &[u8], _signature: &[u8], _proof: &[u8]) -> Result<Vec<u8>> {
+    /// locator-publish (relay draft): commit a signed record.
+    fn locator_publish(
+        &self,
+        _record: &pamp::LocatorRecord,
+    ) -> Result<pamp::LocatorPublishResponse> {
         Err(Error::Transport("locator-publish not supported".into()))
     }
 
@@ -314,41 +320,34 @@ impl Transport for HttpTransport {
         Ok(())
     }
 
-    fn locator_resolve(&self, contact_token: &[u8]) -> Result<Vec<u8>> {
+    /// `locator-resolve-request` is `{1: contact token}` (locator.cddl);
+    /// no capability travels with it.
+    fn locator_resolve(&self, contact_token: &[u8; 32]) -> Result<pamp::LocatorResolveResponse> {
         let body = encode(&Value::Map(vec![(
             Value::Uint(1),
             Value::Bytes(contact_token.to_vec()),
         )]))?;
         let out = self.post("locator-resolve", &body, None)?;
-        let v = decode(&out)?;
-        let m = as_map(&v)?;
-        Ok(as_bytes(get(m, 1)?)?.to_vec())
+        Ok(pamp::LocatorResolveResponse::from_value(&decode(&out)?)?)
     }
 
-    fn locator_get(&self, vrf_label: &[u8], include_proof: bool) -> Result<(Vec<u8>, Vec<u8>)> {
-        let body = encode(&Value::Map(vec![
-            (Value::Uint(1), Value::Bytes(vrf_label.to_vec())),
-            (Value::Uint(2), Value::Uint(u64::from(include_proof))),
-        ]))?;
+    /// `locator-get-request` is `{1: label, ? 2: include proof}`
+    /// (locator.cddl), plus the reference's field 3, the newest tree
+    /// size this client has seen.
+    fn locator_get(&self, req: &pamp::LocatorGetRequest) -> Result<pamp::LocatorGetResponse> {
+        let body = encode(&req.to_value())?;
         let out = self.post("locator-get", &body, None)?;
-        let v = decode(&out)?;
-        let m = as_map(&v)?;
-        Ok((
-            as_bytes(get(m, 1)?)?.to_vec(),
-            as_bytes(get(m, 2)?)?.to_vec(),
-        ))
+        Ok(pamp::LocatorGetResponse::from_value(&decode(&out)?)?)
     }
 
-    fn locator_publish(&self, record: &[u8], signature: &[u8], proof: &[u8]) -> Result<Vec<u8>> {
-        let body = encode(&Value::Map(vec![
-            (Value::Uint(1), Value::Bytes(record.to_vec())),
-            (Value::Uint(2), Value::Bytes(signature.to_vec())),
-            (Value::Uint(3), Value::Bytes(proof.to_vec())),
-        ]))?;
+    /// `locator-publish-request` is `{1: signed record}` (locator.cddl).
+    fn locator_publish(
+        &self,
+        record: &pamp::LocatorRecord,
+    ) -> Result<pamp::LocatorPublishResponse> {
+        let body = encode(&Value::Map(vec![(Value::Uint(1), record.to_value())]))?;
         let out = self.post("locator-publish", &body, None)?;
-        let v = decode(&out)?;
-        let m = as_map(&v)?;
-        Ok(as_bytes(get(m, 1)?)?.to_vec())
+        Ok(pamp::LocatorPublishResponse::from_value(&decode(&out)?)?)
     }
 
     /// push-subscribe: `{2: endpoint, 3: keys}` (envelope.cddl
