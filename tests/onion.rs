@@ -29,13 +29,19 @@ async fn a_message_through_two_hops_arrives() {
     let (mut bob, _) = Client::setup(Config::new(dir_b.path(), "bob").with_home(&home)).unwrap();
     let (alice_id, bob_id) = (alice.account_id().unwrap(), bob.account_id().unwrap());
     let (intro, psk) = ([7u8; 64], [0u8; 32]);
-    alice.open_session(&bob_id, &intro, &psk).unwrap();
-    bob.open_session(&alice_id, &intro, &psk).unwrap();
+    alice
+        .open_session(&bob.as_peer().unwrap(), &intro, &psk)
+        .unwrap();
+    bob.open_session(&alice.as_peer().unwrap(), &intro, &psk)
+        .unwrap();
 
     tokio::task::block_in_place(|| {
         let transport = HttpTransport::new(&home);
-        bob.register_session_mailbox(&alice_id, &transport).unwrap();
-        let cap = bob.issue_deposit_capability(&alice_id, &transport).unwrap();
+        bob.register_session_mailbox(&alice.as_peer().unwrap(), &transport)
+            .unwrap();
+        let cap = bob
+            .issue_deposit_capability(&alice.as_peer().unwrap(), &transport)
+            .unwrap();
 
         // Unpinned: refused before anything is sealed or sent.
         let hops = vec![

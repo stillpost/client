@@ -293,11 +293,6 @@ pub struct Session {
     /// the fetch path performs it.
     #[serde(default)]
     pub pending_rotation: bool,
-    /// The peer's active device signature keys (hex), from its roster in
-    /// a locator record this client verified (first contact). Signed
-    /// rooms take their members' signers from here.
-    #[serde(default)]
-    pub peer_signers: Vec<String>,
 }
 
 impl Session {
@@ -323,7 +318,6 @@ impl Session {
             my_mailbox_key: None,
             pending_rotation: false,
             last_rekey_at: now_secs(),
-            peer_signers: Vec::new(),
         }
     }
 
@@ -417,6 +411,12 @@ struct State {
     /// module).
     #[serde(default)]
     room_states: BTreeMap<String, String>,
+    /// Verified contact packs by account hex: (record hex, code hex).
+    #[serde(default)]
+    contact_packs: BTreeMap<String, (String, String)>,
+    /// Active device signature keys by account hex, from verified rosters.
+    #[serde(default)]
+    peer_signers: BTreeMap<String, Vec<String>>,
     /// The ack log, each entry the hex of its CBOR.
     #[serde(default)]
     ack_log: Vec<String>,
@@ -434,6 +434,41 @@ pub struct Lookup {
     /// A merged update whose effective time is still ahead: show
     /// "locator change pending".
     pub staged: Option<pamp::LocatorRecord>,
+}
+
+/// One device of a peer account: sessions run between devices (per-device
+/// sessions, pinned for -01: the -00 account-level session cannot be
+/// shared by an account's sending devices without key reuse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PeerDevice {
+    pub account: AccountId,
+    pub device: [u8; 16],
+}
+
+impl PeerDevice {
+    pub fn new(account: AccountId, device: [u8; 16]) -> Self {
+        PeerDevice { account, device }
+    }
+
+    /// The session map key: `account hex "." device hex`.
+    pub fn key(&self) -> String {
+        format!("{}.{}", hex_encode(&self.account), hex_encode(&self.device))
+    }
+
+    /// Parses a session map key.
+    pub fn from_key(key: &str) -> Result<Self> {
+        let (a, d) = key
+            .split_once('.')
+            .ok_or_else(|| Error::Crypto("session key without a device".into()))?;
+        Ok(PeerDevice {
+            account: hex_decode(a)?
+                .try_into()
+                .map_err(|_| Error::Crypto("account id size".into()))?,
+            device: hex_decode(d)?
+                .try_into()
+                .map_err(|_| Error::Crypto("device id size".into()))?,
+        })
+    }
 }
 
 /// A Stillpost client.
@@ -462,6 +497,13 @@ pub struct Client {
     pub canaries: BTreeMap<String, u64>,
     /// Room states by room id hex (room module).
     pub room_states: BTreeMap<String, String>,
+    /// Verified contact packs, by account hex: (record hex, code hex).
+    /// They let any of this account's devices open sessions with a
+    /// contact's devices, and travel to a new device at pairing.
+    pub contact_packs: BTreeMap<String, (String, String)>,
+    /// The active device signature keys of each contact (hex), from its
+    /// verified roster; signed rooms take members' signers from here.
+    pub peer_signers: BTreeMap<String, Vec<String>>,
     /// This device's recent fetches and acks, for the sync blob's ack
     /// log (relay draft, "Divergence receipts"), newest last.
     pub ack_log: Vec<pamp::AckLogEntry>,
@@ -564,6 +606,8 @@ impl Client {
             kt_heads: BTreeMap::new(),
             canaries: BTreeMap::new(),
             room_states: BTreeMap::new(),
+            contact_packs: BTreeMap::new(),
+            peer_signers: BTreeMap::new(),
             ack_log: Vec::new(),
             homes,
         };
@@ -601,6 +645,8 @@ impl Client {
             kt_heads: state.kt_heads,
             canaries: state.canaries,
             room_states: state.room_states,
+            contact_packs: state.contact_packs,
+            peer_signers: state.peer_signers,
             ack_log: state
                 .ack_log
                 .iter()
@@ -647,6 +693,8 @@ impl Client {
             kt_heads: self.kt_heads.clone(),
             canaries: self.canaries.clone(),
             room_states: self.room_states.clone(),
+            contact_packs: self.contact_packs.clone(),
+            peer_signers: self.peer_signers.clone(),
             ack_log: self
                 .ack_log
                 .iter()
@@ -670,21 +718,23 @@ impl Client {
     /// optional pairing PSK.
     pub fn open_session(
         &mut self,
-        peer: &AccountId,
+        peer: &PeerDevice,
         ss_intro: &[u8; 64],
         ss_psk: &[u8; 32],
     ) -> Result<&Session> {
         let me = self.identity.account_bytes()?;
         // Both sides must derive the same key schedule, so order the
-        // accounts canonically.
-        let (a, b) = if me <= *peer {
-            (me, *peer)
+        // accounts canonically (the session secret is fresh per device
+        // pair, so two devices of one account get distinct sessions).
+        let (a, b) = if me <= peer.account {
+            (me, peer.account)
         } else {
-            (*peer, me)
+            (peer.account, me)
         };
         let keys = key_schedule(&a, &b, ss_intro, ss_psk);
-        let key = hex_encode(peer);
-        self.sessions.insert(key.clone(), Session::new(peer, &keys));
+        let key = peer.key();
+        self.sessions
+            .insert(key.clone(), Session::new(&peer.account, &keys));
         self.save()?;
         self.sessions.get(&key).ok_or_else(|| Error::NotFound(key))
     }
@@ -693,7 +743,7 @@ impl Client {
     /// hybrid ciphertext to send in the first message.
     pub fn start_session(
         &mut self,
-        peer: &AccountId,
+        peer: &PeerDevice,
         peer_kem: &pamp::crypto::KemPublicKey,
         psk: &[u8; 32],
     ) -> Result<Vec<u8>> {
@@ -706,7 +756,7 @@ impl Client {
     /// first message.
     pub fn accept_session(
         &mut self,
-        peer: &AccountId,
+        peer: &PeerDevice,
         ct: &[u8],
         psk: &[u8; 32],
     ) -> Result<&Session> {
@@ -716,7 +766,7 @@ impl Client {
     }
 
     /// Seals one text message for a peer and queues its envelope.
-    pub fn seal(&mut self, peer: &AccountId, plaintext: &[u8]) -> Result<Envelope> {
+    pub fn seal(&mut self, peer: &PeerDevice, plaintext: &[u8]) -> Result<Envelope> {
         let content = pamp::Content {
             content_type: 1,
             payload: plaintext.to_vec(),
@@ -729,9 +779,9 @@ impl Client {
     }
 
     /// Seals one content item for a peer and queues its envelope.
-    pub fn seal_content(&mut self, peer: &AccountId, content: pamp::Content) -> Result<Envelope> {
+    pub fn seal_content(&mut self, peer: &PeerDevice, content: pamp::Content) -> Result<Envelope> {
         use rand::RngCore;
-        let key = hex_encode(peer);
+        let key = peer.key();
         let session = self
             .sessions
             .get_mut(&key)
@@ -806,7 +856,7 @@ impl Client {
         body.extend_from_slice(&nonce);
         body.extend_from_slice(&ciphertext);
 
-        let mailbox_token = provisional_mailbox_token(peer);
+        let mailbox_token = provisional_mailbox_token(&peer.account);
         let envelope = Envelope {
             mailbox_token,
             size_class: size_class(body.len()),
@@ -834,10 +884,10 @@ impl Client {
     /// Opens one received envelope from a peer and checks its MAC.
     pub fn open_envelope(
         &mut self,
-        peer: &AccountId,
+        peer: &PeerDevice,
         envelope: &Envelope,
     ) -> Result<pamp::Content> {
-        let key = hex_encode(peer);
+        let key = peer.key();
         let session = self
             .sessions
             .get_mut(&key)
@@ -959,8 +1009,8 @@ impl Client {
 
     /// Mixes a rekey secret into this session's chain, as the healing step
     /// in the core document defines. Drops skipped keys and replay state.
-    pub fn heal_session(&mut self, peer: &AccountId, secret: &[u8; 64]) -> Result<()> {
-        let key = hex_encode(peer);
+    pub fn heal_session(&mut self, peer: &PeerDevice, secret: &[u8; 64]) -> Result<()> {
+        let key = peer.key();
         let session = self
             .sessions
             .get_mut(&key)
@@ -1199,10 +1249,10 @@ impl Client {
         Ok(id)
     }
 
-    fn session_of(&self, peer: &AccountId) -> Result<&Session> {
+    fn session_of(&self, peer: &PeerDevice) -> Result<&Session> {
         self.sessions
-            .get(&hex_encode(peer))
-            .ok_or_else(|| Error::NotFound("no session with this peer".into()))
+            .get(&peer.key())
+            .ok_or_else(|| Error::NotFound("no session with this peer device".into()))
     }
 
     /// The draft-00 session mailbox token at epoch 0 at a named home,
@@ -1211,8 +1261,8 @@ impl Client {
     /// own token (relay draft, "Mailbox token").
     fn session_mailbox_for(
         &self,
-        peer: &AccountId,
-        recipient: &AccountId,
+        peer: &PeerDevice,
+        recipient: &[u8; 16],
         home_id: &[u8; 32],
     ) -> Result<[u8; 32]> {
         let session = self.session_of(peer)?;
@@ -1222,7 +1272,7 @@ impl Client {
         let k_mbox = mailbox_key_epoch0(&k_root);
         Ok(session_token(
             &k_mbox,
-            &RecipientId::Account(*recipient),
+            &RecipientId::Device(*recipient),
             home_id,
             0,
         ))
@@ -1231,14 +1281,14 @@ impl Client {
     /// The token of the PEER's receiving mailbox for the session, at
     /// their announced epoch (relay draft, "Mailbox token"). Without an
     /// announcement the token derives at epoch 0.
-    fn peer_mailbox_token(&self, peer: &AccountId) -> Result<[u8; 32]> {
+    fn peer_mailbox_token(&self, peer: &PeerDevice) -> Result<[u8; 32]> {
         self.peer_mailbox_token_for(peer, &self.pinned_home_id()?)
     }
 
     /// The peer's mailbox token at a named home: the derivation
     /// includes the home id, so each home is a different mailbox
     /// (relay draft, "Mailbox token").
-    fn peer_mailbox_token_for(&self, peer: &AccountId, home_id: &[u8; 32]) -> Result<[u8; 32]> {
+    fn peer_mailbox_token_for(&self, peer: &PeerDevice, home_id: &[u8; 32]) -> Result<[u8; 32]> {
         let session = self.session_of(peer)?;
         if let (Some(key_hex), Some(epoch)) = (&session.peer_mailbox_key, session.peer_epoch) {
             let key: [u8; 32] = hex_decode(key_hex)?
@@ -1246,24 +1296,28 @@ impl Client {
                 .map_err(|_| Error::Crypto("mailbox key size".into()))?;
             return Ok(session_token(
                 &key,
-                &RecipientId::Account(*peer),
+                &RecipientId::Device(peer.device),
                 home_id,
                 epoch,
             ));
         }
-        self.session_mailbox_for(peer, peer, home_id)
+        self.session_mailbox_for(peer, &peer.device, home_id)
     }
 
     /// The tokens of MY receiving mailboxes for the session with `peer`:
     /// the current epoch, and the previous one while deposits may
     /// still be in flight to it.
-    fn my_mailbox_tokens(&self, peer: &AccountId) -> Result<Vec<[u8; 32]>> {
+    fn my_mailbox_tokens(&self, peer: &PeerDevice) -> Result<Vec<[u8; 32]>> {
         self.my_mailbox_tokens_for(peer, &self.pinned_home_id()?)
     }
 
     /// My mailbox tokens at a named home, across epochs.
-    fn my_mailbox_tokens_for(&self, peer: &AccountId, home_id: &[u8; 32]) -> Result<Vec<[u8; 32]>> {
-        let me = self.identity.account_bytes()?;
+    fn my_mailbox_tokens_for(
+        &self,
+        peer: &PeerDevice,
+        home_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>> {
+        let me = self.identity.device_bytes()?;
         let session = self.session_of(peer)?;
         let mut out = Vec::new();
         match &session.my_mailbox_key {
@@ -1273,7 +1327,7 @@ impl Client {
                     .map_err(|_| Error::Crypto("mailbox key size".into()))?;
                 out.push(session_token(
                     &key,
-                    &RecipientId::Account(me),
+                    &RecipientId::Device(me),
                     &home_id,
                     session.my_epoch,
                 ));
@@ -1288,7 +1342,7 @@ impl Client {
                             .map_err(|_| Error::Crypto("root key size".into()))?;
                         out.push(session_token(
                             &pamp::mailbox_key_epoch0(&k_root),
-                            &RecipientId::Account(me),
+                            &RecipientId::Device(me),
                             &home_id,
                             0,
                         ));
@@ -1301,7 +1355,7 @@ impl Client {
                     .map_err(|_| Error::Crypto("root key size".into()))?;
                 out.push(session_token(
                     &pamp::mailbox_key_epoch0(&k_root),
-                    &RecipientId::Account(me),
+                    &RecipientId::Device(me),
                     &home_id,
                     0,
                 ));
@@ -1316,7 +1370,7 @@ impl Client {
     /// each mailbox before announcing its epoch).
     pub fn register_session_mailbox(
         &mut self,
-        peer: &AccountId,
+        peer: &PeerDevice,
         transport: &dyn Transport,
     ) -> Result<()> {
         self.ensure_home_pin(transport)?;
@@ -1353,7 +1407,7 @@ impl Client {
     /// capability)` pairs an announcement carries.
     fn issue_home_caps(
         &mut self,
-        peer: &AccountId,
+        peer: &PeerDevice,
         transport: &dyn Transport,
     ) -> Result<Vec<([u8; 32], [u8; 32])>> {
         let mut pairs = Vec::new();
@@ -1399,7 +1453,7 @@ impl Client {
 
     /// The capability the peer issued for a named home, from their
     /// announcement.
-    fn peer_capability_for_home(&self, peer: &AccountId, home_id: &[u8; 32]) -> Option<[u8; 32]> {
+    fn peer_capability_for_home(&self, peer: &PeerDevice, home_id: &[u8; 32]) -> Option<[u8; 32]> {
         let session = self.session_of(peer).ok()?;
         let want = hex_encode(home_id);
         for (id_hex, cap_hex) in &session.peer_home_caps {
@@ -1418,7 +1472,7 @@ impl Client {
     /// scope). The home stores only its hash.
     pub fn issue_deposit_capability(
         &mut self,
-        peer: &AccountId,
+        peer: &PeerDevice,
         transport: &dyn Transport,
     ) -> Result<[u8; 32]> {
         self.ensure_home_pin(transport)?;
@@ -1522,7 +1576,7 @@ impl Client {
     /// another hop is the caller's to follow by its choice of transport.
     pub fn send_onion(
         &mut self,
-        peer: &AccountId,
+        account: &AccountId,
         text: &str,
         hops: &[OnionHop],
         capability: &[u8; 32],
@@ -1547,53 +1601,59 @@ impl Client {
             parent_id: 0,
             parent_author: None,
         };
-        self.seal_content(peer, content)?;
-        let item = self
-            .outbox
-            .last()
-            .cloned()
-            .ok_or_else(|| Error::NotFound("outbox".into()))?;
-        let mut req = self.deposit_request(&item)?;
-        req.capability = Some(*capability);
-        // One single-use capability per hop, an hour to live.
-        let expiry = now_secs() + 3600;
-        let mut chain = Vec::with_capacity(hops.len());
-        for (i, hop) in hops.iter().enumerate() {
-            let mut cap = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut cap);
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(&Sha512::digest(cap)[..32]);
-            crate::transport::HttpTransport::new(hop.url.clone())
-                .onion_capability_issue(&hash, expiry)?;
-            let next = match hops.get(i + 1) {
-                Some(h) => h.url.clone(),
-                None => self
-                    .primary_home()
-                    .ok_or_else(|| Error::NotFound("onion: this account has no home".into()))?
-                    .to_string(),
-            };
-            chain.push(pamp::onion::Hop {
-                channel_key: hop.channel_key.clone(),
-                capability: cap,
-                next: next.into_bytes(),
-            });
+        let devices = self.peer_devices(account);
+        if devices.is_empty() {
+            return Err(Error::NotFound("no session with this peer".into()));
         }
-        let mut onion = pamp::onion::build(&chain, &req, Vec::new())?;
-        let base = pamp::cbor::encode(&onion.to_value())?.len();
-        let class = SIZE_CLASSES
-            .iter()
-            .copied()
-            .find(|c| *c >= base)
-            .ok_or_else(|| Error::Pamp("onion: the message does not fit class 6".into()))?;
-        let n = fill_for(base, class).ok_or_else(|| Error::Pamp("onion: padding".into()))?;
-        let mut fill = vec![0u8; n];
-        rand::rngs::OsRng.fill_bytes(&mut fill);
-        onion.fill = fill;
-        let bytes = pamp::cbor::encode(&onion.to_value())?;
-        crate::transport::HttpTransport::new(hops[0].url.clone()).onion_forward(&bytes)?;
-        self.outbox.pop();
+        for peer in devices {
+            self.seal_content(&peer, content.clone())?;
+            let item = self
+                .outbox
+                .last()
+                .cloned()
+                .ok_or_else(|| Error::NotFound("outbox".into()))?;
+            let mut req = self.deposit_request(&item)?;
+            req.capability = Some(self.peer_device_capability(&peer).unwrap_or(*capability));
+            // One single-use capability per hop, an hour to live.
+            let expiry = now_secs() + 3600;
+            let mut chain = Vec::with_capacity(hops.len());
+            for (i, hop) in hops.iter().enumerate() {
+                let mut cap = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut cap);
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&Sha512::digest(cap)[..32]);
+                crate::transport::HttpTransport::new(hop.url.clone())
+                    .onion_capability_issue(&hash, expiry)?;
+                let next = match hops.get(i + 1) {
+                    Some(h) => h.url.clone(),
+                    None => self
+                        .primary_home()
+                        .ok_or_else(|| Error::NotFound("onion: this account has no home".into()))?
+                        .to_string(),
+                };
+                chain.push(pamp::onion::Hop {
+                    channel_key: hop.channel_key.clone(),
+                    capability: cap,
+                    next: next.into_bytes(),
+                });
+            }
+            let mut onion = pamp::onion::build(&chain, &req, Vec::new())?;
+            let base = pamp::cbor::encode(&onion.to_value())?.len();
+            let class = SIZE_CLASSES
+                .iter()
+                .copied()
+                .find(|c| *c >= base)
+                .ok_or_else(|| Error::Pamp("onion: the message does not fit class 6".into()))?;
+            let n = fill_for(base, class).ok_or_else(|| Error::Pamp("onion: padding".into()))?;
+            let mut fill = vec![0u8; n];
+            rand::rngs::OsRng.fill_bytes(&mut fill);
+            onion.fill = fill;
+            let bytes = pamp::cbor::encode(&onion.to_value())?;
+            crate::transport::HttpTransport::new(hops[0].url.clone()).onion_forward(&bytes)?;
+            self.outbox.pop();
+        }
         self.messages.push(StoredMessage {
-            peer: hex_encode(peer),
+            peer: hex_encode(account),
             direction: "out".into(),
             content_type: 1,
             payload_hex: hex_encode(text.as_bytes()),
@@ -1779,10 +1839,86 @@ impl Client {
         transport: &dyn Transport,
     ) -> Result<DepositAck> {
         self.verify_locator_record(record, code, transport)?;
-        let peer: AccountId = record.account_id;
-        // Encapsulate to the recipient's intro key (core draft, "Intro
-        // key"); the unpaired first message rests on it alone.
-        let intro = &record.intro_key.intro_kem_pk;
+        let content = pamp::Content {
+            content_type: 1,
+            payload: text.as_bytes().to_vec(),
+            ttl_seconds: 0,
+            thread_id: 0,
+            parent_id: 0,
+            parent_author: None,
+        };
+        let ack = self.open_device_sessions(record, code, Some(content), transport)?;
+        let ack = ack.ok_or_else(|| Error::NotFound("the record lists no active device".into()))?;
+        self.messages.push(StoredMessage {
+            peer: hex_encode(&record.account_id),
+            direction: "out".into(),
+            content_type: 1,
+            payload_hex: hex_encode(text.as_bytes()),
+            at: now_secs(),
+            parent_id: 0,
+        });
+        self.contact_packs.insert(
+            hex_encode(&record.account_id),
+            (hex_encode(&record.encode()?), hex_encode(&code.to_bytes())),
+        );
+        self.save()?;
+        Ok(ack)
+    }
+
+    /// Opens a session with every active device of a verified record that
+    /// this client has no session with yet, each through the intro
+    /// mailbox (first contact per device). `content` rides the first
+    /// message; without it the message carries this side's epoch
+    /// announcement only. Returns the first deposit's ack, if any device
+    /// was new.
+    pub fn open_device_sessions(
+        &mut self,
+        record: &pamp::LocatorRecord,
+        code: &pamp::ContactCode,
+        content: Option<pamp::Content>,
+        transport: &dyn Transport,
+    ) -> Result<Option<DepositAck>> {
+        let mut first = None;
+        let devices: Vec<pamp::DeviceEntry> = record
+            .roster
+            .devices
+            .iter()
+            .filter(|d| d.status == pamp::identity::device_status::ACTIVE)
+            .cloned()
+            .collect();
+        for device in devices {
+            let pd = PeerDevice::new(record.account_id, device.device_id);
+            if self.sessions.contains_key(&pd.key()) {
+                continue;
+            }
+            let c = content.clone().unwrap_or(pamp::Content {
+                content_type: 13,
+                payload: Vec::new(),
+                ttl_seconds: 0,
+                thread_id: 0,
+                parent_id: 0,
+                parent_author: None,
+            });
+            let ack = self.send_first_to_device(record, code, &device, c, transport)?;
+            first.get_or_insert(ack);
+        }
+        self.learn_peer_signers(record)?;
+        Ok(first)
+    }
+
+    fn send_first_to_device(
+        &mut self,
+        record: &pamp::LocatorRecord,
+        code: &pamp::ContactCode,
+        device: &pamp::DeviceEntry,
+        content: pamp::Content,
+        transport: &dyn Transport,
+    ) -> Result<DepositAck> {
+        let peer = PeerDevice::new(record.account_id, device.device_id);
+        // Encapsulate to this device's KEM key from the verified roster
+        // (field 3): one session per recipient device (pinned for -01;
+        // -00 encapsulates once, to the record's intro key).
+        let intro = &device.kem_pk;
         let mut pk_bytes = Vec::with_capacity(intro.pk_x.len() + intro.pk_ml.len());
         pk_bytes.extend_from_slice(&intro.pk_x);
         pk_bytes.extend_from_slice(&intro.pk_ml);
@@ -1808,7 +1944,7 @@ impl Client {
         {
             let session = self
                 .sessions
-                .get_mut(&hex_encode(&peer))
+                .get_mut(&peer.key())
                 .ok_or_else(|| Error::NotFound("no session".into()))?;
             let k_root: [u8; 64] = hex_decode(&session.k_root)?
                 .try_into()
@@ -1820,7 +1956,7 @@ impl Client {
         }
         let session = self
             .sessions
-            .get(&hex_encode(&peer))
+            .get(&peer.key())
             .ok_or_else(|| Error::NotFound("no session".into()))?;
         let k_root: [u8; 64] = hex_decode(&session.k_root)?
             .try_into()
@@ -1847,17 +1983,7 @@ impl Client {
 
         // Seal the text under the new session and wrap it with the
         // handshake map.
-        let envelope = self.seal_content(
-            &peer,
-            pamp::Content {
-                content_type: 1,
-                payload: text.as_bytes().to_vec(),
-                ttl_seconds: 0,
-                thread_id: 0,
-                parent_id: 0,
-                parent_author: None,
-            },
-        )?;
+        let envelope = self.seal_content(&peer, content)?;
         let fm = pamp::FirstMessage {
             init,
             sealed: envelope.body,
@@ -1906,16 +2032,8 @@ impl Client {
             }
         }
 
-        // Delivered: pop the queued envelope and record the message.
+        // Delivered: pop the queued envelope.
         self.outbox.pop();
-        self.messages.push(StoredMessage {
-            peer: hex_encode(&peer),
-            direction: "out".into(),
-            content_type: 1,
-            payload_hex: hex_encode(text.as_bytes()),
-            at: now_secs(),
-            parent_id: 0,
-        });
         self.save()?;
         Ok(ack)
     }
@@ -1935,6 +2053,7 @@ impl Client {
         };
         let dev = self.device_capability()?;
         let mut out = Vec::new();
+        let mut accepted: Vec<PeerDevice> = Vec::new();
         let resp = transport.fetch(&req, &dev)?;
         let mut firsts = resp.envelopes.clone();
         // The second home's intro mailbox, when one is configured.
@@ -1963,11 +2082,11 @@ impl Client {
         };
         for fetched in resp.envelopes {
             let fm = pamp::FirstMessage::decode(&fetched.envelope.body)?;
-            let sender: AccountId = fm.init.account_id;
+            let sender = PeerDevice::new(fm.init.account_id, fm.init.device_id);
             // A second home returns the same first message again. A
             // session it would establish already exists, so this is
             // the duplicate: acknowledge it and move on.
-            if self.sessions.contains_key(&hex_encode(&sender)) {
+            if self.sessions.contains_key(&sender.key()) {
                 transport.ack(&token, &dev, fetched.seq)?;
                 self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
                 continue;
@@ -1985,7 +2104,7 @@ impl Client {
             {
                 let session = self
                     .sessions
-                    .get_mut(&hex_encode(&sender))
+                    .get_mut(&sender.key())
                     .ok_or_else(|| Error::NotFound("no session".into()))?;
                 let mut pk_bytes = Vec::with_capacity(
                     fm.init.ratchet_pk.pk_x.len() + fm.init.ratchet_pk.pk_ml.len(),
@@ -1997,7 +2116,7 @@ impl Client {
             if let Some(ann) = &fm.init.epoch_announcement {
                 let session = self
                     .sessions
-                    .get_mut(&hex_encode(&sender))
+                    .get_mut(&sender.key())
                     .ok_or_else(|| Error::NotFound("no session".into()))?;
                 session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
                 session.peer_epoch = Some(ann.epoch);
@@ -2018,13 +2137,18 @@ impl Client {
             let content = match self.open_envelope(&sender, &env) {
                 Ok(content) => content,
                 Err(_) => {
+                    // Sealed to another device of this account (the KEM's
+                    // implicit rejection gave a key that opens nothing):
+                    // not this device's session.
+                    self.sessions.remove(&sender.key());
                     transport.ack(&token, &dev, fetched.seq)?;
                     self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
                     continue;
                 }
             };
+            accepted.push(sender);
             self.messages.push(StoredMessage {
-                peer: hex_encode(&sender),
+                peer: hex_encode(&sender.account),
                 direction: "in".into(),
                 content_type: content.content_type,
                 payload_hex: hex_encode(&content.payload),
@@ -2033,7 +2157,7 @@ impl Client {
             });
             if content.content_type == 1 {
                 if let Ok(text) = String::from_utf8(content.payload.clone()) {
-                    out.push((sender, text));
+                    out.push((sender.account, text));
                 }
             }
             transport.ack(&token, &dev, fetched.seq)?;
@@ -2043,13 +2167,12 @@ impl Client {
         // announcement back, so their replies deposit to this
         // mailbox with the capability it names (relay draft, "The
         // first message and the reply path").
-        let senders: Vec<AccountId> = out.iter().map(|(id, _)| *id).collect();
-        for sender in senders {
+        for sender in accepted {
             self.register_session_mailbox(&sender, transport)?;
             let pairs = self.issue_home_caps(&sender, transport)?;
             let session = self
                 .sessions
-                .get(&hex_encode(&sender))
+                .get(&sender.key())
                 .ok_or_else(|| Error::NotFound("no session".into()))?;
             let k_root: [u8; 64] = hex_decode(&session.k_root)?
                 .try_into()
@@ -2059,9 +2182,16 @@ impl Client {
                 mailbox_key: pamp::mailbox_key_epoch0(&k_root),
                 homes: pairs,
             };
-            let sender_cap = self.peer_deposit_capability(&sender)?;
+            let sender_cap = self.peer_device_capability(&sender)?;
             self.save()?;
-            self.send_content(&sender, 20, &announcement.encode()?, transport, &sender_cap)?;
+            self.send_with_device(
+                &sender,
+                20,
+                &announcement.encode()?,
+                0,
+                transport,
+                &sender_cap,
+            )?;
         }
         self.save()?;
         Ok(out)
@@ -2069,7 +2199,16 @@ impl Client {
 
     /// The deposit capability the peer issued for their mailbox, from
     /// their epoch announcement: the capability replies deposit with.
-    pub fn peer_deposit_capability(&self, peer: &AccountId) -> Result<[u8; 32]> {
+    pub fn peer_deposit_capability(&self, account: &AccountId) -> Result<[u8; 32]> {
+        self.peer_devices(account)
+            .iter()
+            .find_map(|d| self.peer_device_capability(d).ok())
+            .ok_or_else(|| Error::NotFound("the peer issued no deposit capability".into()))
+    }
+
+    /// The deposit capability one peer device issued, from its epoch
+    /// announcement.
+    pub fn peer_device_capability(&self, peer: &PeerDevice) -> Result<[u8; 32]> {
         let session = self.session_of(peer)?;
         let hex = session
             .peer_deposit_cap
@@ -2083,10 +2222,7 @@ impl Client {
     /// The deposit request for a queued envelope. The mailbox token is the
     /// same one the envelope carries, so an ack can find it again.
     pub fn deposit_request(&self, item: &OutboxItem) -> Result<DepositRequest> {
-        let peer = hex_decode(&item.peer)?;
-        let peer: AccountId = peer
-            .try_into()
-            .map_err(|_| Error::Crypto("peer account id size".into()))?;
+        let peer = PeerDevice::from_key(&item.peer)?;
         let mut envelope = Envelope::decode(&hex_decode(&item.envelope_hex)?)?;
         let token = self.peer_mailbox_token(&peer)?;
         envelope.mailbox_token = token;
@@ -2101,7 +2237,7 @@ impl Client {
     /// A fetch request for the mailbox this device shares with `peer`.
     /// Each peer has its own token, so one sender cannot fill, read or
     /// acknowledge another sender's queue.
-    pub fn fetch_request(&self, peer: &AccountId, from_counter: u64) -> Result<FetchRequest> {
+    pub fn fetch_request(&self, peer: &PeerDevice, from_counter: u64) -> Result<FetchRequest> {
         let token = self
             .my_mailbox_tokens(peer)?
             .first()
@@ -2113,6 +2249,14 @@ impl Client {
             capability: None,
             from_counter,
         })
+    }
+
+    /// This device as another device addresses it: account and device id.
+    pub fn as_peer(&self) -> Result<PeerDevice> {
+        Ok(PeerDevice::new(
+            self.identity.account_bytes()?,
+            self.identity.device_bytes()?,
+        ))
     }
 
     /// This device's account id.
@@ -2147,6 +2291,75 @@ impl Client {
     pub fn send_with(
         &mut self,
         peer: &AccountId,
+        content_type: u64,
+        payload: &[u8],
+        parent_id: u64,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<DepositAck> {
+        // Per-device sessions: one sealed copy per device session with
+        // this account, each under that device's deposit capability
+        // (the `capability` argument stands in for a session that has
+        // none yet).
+        let devices = self.peer_devices(peer);
+        if devices.is_empty() {
+            return Err(Error::NotFound("no session with this peer".into()));
+        }
+        let mut first: Option<DepositAck> = None;
+        let mut last_err = None;
+        for d in devices {
+            let cap = self
+                .peer_device_capability(&d)
+                .map(|c| c.to_vec())
+                .unwrap_or_else(|_| capability.to_vec());
+            match self.send_with_device(&d, content_type, payload, parent_id, transport, &cap) {
+                Ok(ack) => {
+                    first.get_or_insert(ack);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let Some(ack) = first else {
+            return Err(last_err.unwrap_or_else(|| Error::NotFound("no device took it".into())));
+        };
+        self.messages.push(StoredMessage {
+            peer: hex_encode(peer),
+            direction: "out".into(),
+            content_type,
+            payload_hex: hex_encode(payload),
+            at: now_secs(),
+            parent_id,
+        });
+        self.save()?;
+        Ok(ack)
+    }
+
+    /// The device sessions this client has with an account.
+    pub fn peer_devices(&self, account: &AccountId) -> Vec<PeerDevice> {
+        let prefix = format!("{}.", hex_encode(account));
+        self.sessions
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .filter_map(|k| PeerDevice::from_key(k).ok())
+            .collect()
+    }
+
+    /// Every account this client has a session with.
+    pub fn peer_accounts(&self) -> Vec<AccountId> {
+        let mut out: Vec<AccountId> = self
+            .sessions
+            .keys()
+            .filter_map(|k| PeerDevice::from_key(k).ok())
+            .map(|d| d.account)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn send_with_device(
+        &mut self,
+        peer: &PeerDevice,
         content_type: u64,
         payload: &[u8],
         parent_id: u64,
@@ -2204,14 +2417,6 @@ impl Client {
             }
         }
         self.outbox.pop();
-        self.messages.push(StoredMessage {
-            peer: hex_encode(peer),
-            direction: "out".into(),
-            content_type,
-            payload_hex: hex_encode(payload),
-            at: now_secs(),
-            parent_id,
-        });
         self.save()?;
         Ok(ack)
     }
@@ -2381,6 +2586,20 @@ impl Client {
         transport: &dyn Transport,
         capability: &[u8],
     ) -> Result<Vec<String>> {
+        // Every device session with this account has its own mailbox.
+        let mut out = Vec::new();
+        for d in self.peer_devices(peer) {
+            out.extend(self.receive_from_device(&d, transport, capability)?);
+        }
+        Ok(out)
+    }
+
+    fn receive_from_device(
+        &mut self,
+        peer: &PeerDevice,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<Vec<String>> {
         self.ensure_home_pin(transport)?;
         let tokens = self.my_mailbox_tokens(peer)?;
         let mut out = Vec::new();
@@ -2409,7 +2628,7 @@ impl Client {
                     // first message and the reply path"). Store the
                     // peer's new epoch; it is not a message.
                     if let Ok(ann) = pamp::EpochAnnouncement::decode(&content.payload) {
-                        if let Some(session) = self.sessions.get_mut(&hex_encode(peer)) {
+                        if let Some(session) = self.sessions.get_mut(&peer.key()) {
                             session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
                             session.peer_epoch = Some(ann.epoch);
                             if let Some((_, cap)) = ann.homes.first() {
@@ -2426,13 +2645,13 @@ impl Client {
                     self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
                     continue;
                 }
-                if let Some(session) = self.sessions.get(&hex_encode(peer)) {
+                if let Some(session) = self.sessions.get(&peer.key()) {
                     if session.pending_rotation {
                         rotate = true;
                     }
                 }
                 self.messages.push(StoredMessage {
-                    peer: hex_encode(peer),
+                    peer: hex_encode(&peer.account),
                     direction: "in".into(),
                     content_type: content.content_type,
                     payload_hex: hex_encode(&content.payload),
@@ -2481,9 +2700,7 @@ impl Client {
                                     if let Ok(ann) =
                                         pamp::EpochAnnouncement::decode(&content.payload)
                                     {
-                                        if let Some(session) =
-                                            self.sessions.get_mut(&hex_encode(peer))
-                                        {
+                                        if let Some(session) = self.sessions.get_mut(&peer.key()) {
                                             session.peer_mailbox_key =
                                                 Some(hex_encode(&ann.mailbox_key));
                                             session.peer_epoch = Some(ann.epoch);
@@ -2506,13 +2723,13 @@ impl Client {
                                     self.log_ack(Some(id_b), &token, fetched.seq);
                                     continue;
                                 }
-                                if let Some(session) = self.sessions.get(&hex_encode(peer)) {
+                                if let Some(session) = self.sessions.get(&peer.key()) {
                                     if session.pending_rotation {
                                         rotate = true;
                                     }
                                 }
                                 self.messages.push(StoredMessage {
-                                    peer: hex_encode(peer),
+                                    peer: hex_encode(&peer.account),
                                     direction: "in".into(),
                                     content_type: content.content_type,
                                     payload_hex: hex_encode(&content.payload),
@@ -2550,12 +2767,12 @@ impl Client {
     }
 
     /// Announces my next mailbox epoch for the session with `peer`.
-    fn rotate_epoch(&mut self, peer: &AccountId, transport: &dyn Transport) -> Result<()> {
+    fn rotate_epoch(&mut self, peer: &PeerDevice, transport: &dyn Transport) -> Result<()> {
         let me = self.identity.account_bytes()?;
         let (epoch, key, pending) = {
             let session = self
                 .sessions
-                .get_mut(&hex_encode(peer))
+                .get_mut(&peer.key())
                 .ok_or_else(|| Error::NotFound("no session".into()))?;
             session.pending_rotation = false;
             session.my_epoch += 1;
@@ -2586,10 +2803,10 @@ impl Client {
             let cap: [u8; 32] = hex_decode(&cap_hex)?
                 .try_into()
                 .map_err(|_| Error::Crypto("capability size".into()))?;
-            self.send_content(peer, 20, &announcement.encode()?, transport, &cap)?;
+            self.send_with_device(peer, 20, &announcement.encode()?, 0, transport, &cap)?;
             let _ = me;
         } else {
-            if let Some(session) = self.sessions.get_mut(&hex_encode(peer)) {
+            if let Some(session) = self.sessions.get_mut(&peer.key()) {
                 session.pending_rotation = true;
             }
         }
@@ -2774,10 +2991,9 @@ impl Client {
             .filter(|d| d.status == pamp::identity::device_status::ACTIVE)
             .map(|d| hex_encode(&d.sig_pk))
             .collect();
-        if let Some(session) = self.sessions.get_mut(&hex_encode(&record.account_id)) {
-            session.peer_signers = signers;
-            self.save()?;
-        }
+        self.peer_signers
+            .insert(hex_encode(&record.account_id), signers);
+        self.save()?;
         Ok(())
     }
 
@@ -3230,8 +3446,8 @@ mod tests {
         let cfg_b = Config::new(base.join("b"), "b").with_home("http://127.0.0.1");
         let (mut a, _phrase_a) = Client::setup(cfg_a).unwrap();
         let (mut b, _phrase_b) = Client::setup(cfg_b).unwrap();
-        let a_id = a.identity.account_bytes().unwrap();
-        let b_id = b.identity.account_bytes().unwrap();
+        let a_id = a.as_peer().unwrap();
+        let b_id = b.as_peer().unwrap();
         let b_kem = b.identity.device_kem_public().unwrap();
         let psk = [0u8; 32];
         let ct = a.start_session(&b_id, &b_kem, &psk).unwrap();
@@ -3274,8 +3490,8 @@ mod tests {
             Client::setup(Config::new(base.join("a"), "a").with_home("http://127.0.0.1")).unwrap();
         let (mut b, _) =
             Client::setup(Config::new(base.join("b"), "b").with_home("http://127.0.0.1")).unwrap();
-        let a_id = a.identity.account_bytes().unwrap();
-        let b_id = b.identity.account_bytes().unwrap();
+        let a_id = a.as_peer().unwrap();
+        let b_id = b.as_peer().unwrap();
         let kem = b.identity.device_kem_public().unwrap();
         let psk = [0u8; 32];
         let ct = a.start_session(&b_id, &kem, &psk).unwrap();

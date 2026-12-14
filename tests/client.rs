@@ -160,8 +160,11 @@ fn roster_locator_backup_sync_and_search() {
 
     let bob_kem = bob.identity.device_kem_public().unwrap();
     let psk = [0u8; 32];
-    let ct = alice.start_session(&bob_id, &bob_kem, &psk).unwrap();
-    bob.accept_session(&alice_id, &ct, &psk).unwrap();
+    let ct = alice
+        .start_session(&bob.as_peer().unwrap(), &bob_kem, &psk)
+        .unwrap();
+    bob.accept_session(&alice.as_peer().unwrap(), &ct, &psk)
+        .unwrap();
     let relay = Mock::default();
     alice
         .send_text(&bob_id, "searchable words", &relay, b"cap")
@@ -183,8 +186,11 @@ fn send_and_receive_over_a_relay() {
     let bob_id = bob.account_id().unwrap();
     let intro = [7u8; 64];
     let psk = [0u8; 32];
-    alice.open_session(&bob_id, &intro, &psk).unwrap();
-    bob.open_session(&alice_id, &intro, &psk).unwrap();
+    alice
+        .open_session(&bob.as_peer().unwrap(), &intro, &psk)
+        .unwrap();
+    bob.open_session(&alice.as_peer().unwrap(), &intro, &psk)
+        .unwrap();
 
     let relay = Mock::default();
     alice

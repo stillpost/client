@@ -25,20 +25,25 @@ fn client(url: &str, dir: &tempfile::TempDir, name: &str) -> Client {
 /// A 1:1 session from `a` to `b` in both directions, each side holding
 /// the other's deposit capability (as first contact leaves it).
 fn pair(a: &mut Client, b: &mut Client, t: &HttpTransport) {
-    let (ia, ib) = (a.account_id().unwrap(), b.account_id().unwrap());
     let (intro, psk) = ([9u8; 64], [0u8; 32]);
-    a.open_session(&ib, &intro, &psk).unwrap();
-    b.open_session(&ia, &intro, &psk).unwrap();
-    b.register_session_mailbox(&ia, t).unwrap();
-    let cap_for_a = b.issue_deposit_capability(&ia, t).unwrap();
-    a.register_session_mailbox(&ib, t).unwrap();
-    let cap_for_b = a.issue_deposit_capability(&ib, t).unwrap();
+    a.open_session(&b.as_peer().unwrap(), &intro, &psk).unwrap();
+    b.open_session(&a.as_peer().unwrap(), &intro, &psk).unwrap();
+    b.register_session_mailbox(&a.as_peer().unwrap(), t)
+        .unwrap();
+    let cap_for_a = b
+        .issue_deposit_capability(&a.as_peer().unwrap(), t)
+        .unwrap();
+    a.register_session_mailbox(&b.as_peer().unwrap(), t)
+        .unwrap();
+    let cap_for_b = a
+        .issue_deposit_capability(&b.as_peer().unwrap(), t)
+        .unwrap();
     a.sessions
-        .get_mut(&hex::encode(ib))
+        .get_mut(&b.as_peer().unwrap().key())
         .unwrap()
         .peer_deposit_cap = Some(hex::encode(cap_for_a));
     b.sessions
-        .get_mut(&hex::encode(ia))
+        .get_mut(&a.as_peer().unwrap().key())
         .unwrap()
         .peer_deposit_cap = Some(hex::encode(cap_for_b));
 }
@@ -335,11 +340,7 @@ async fn a_signed_room_attributes_messages_and_commits() {
         assert!(err.to_string().contains("not verified"), "{err}");
         // As first contact would record them from the peers' rosters.
         for (who, signer) in [(bob_id, signer_hex(&bob)), (carol_id, signer_hex(&carol))] {
-            alice
-                .sessions
-                .get_mut(&hex::encode(who))
-                .unwrap()
-                .peer_signers = vec![signer];
+            alice.peer_signers.insert(hex::encode(who), vec![signer]);
         }
         let room = alice.create_room_signed(&[bob_id], &url, &t).unwrap();
         let dev = bob.device_capability().unwrap();

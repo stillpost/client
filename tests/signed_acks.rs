@@ -38,15 +38,21 @@ async fn client_pins_and_verifies_then_refuses_a_pin_break() {
     let alice_id = alice.account_id().unwrap();
     let intro = [7u8; 64];
     let psk = [0u8; 32];
-    alice.open_session(&bob_id, &intro, &psk).unwrap();
-    bob.open_session(&alice_id, &intro, &psk).unwrap();
+    alice
+        .open_session(&bob.as_peer().unwrap(), &intro, &psk)
+        .unwrap();
+    bob.open_session(&alice.as_peer().unwrap(), &intro, &psk)
+        .unwrap();
 
     let transport = HttpTransport::new(&url_a);
     // Bob creates the mailbox he fetches for this session and issues
     // Alice a deposit capability for it, out of band (relay draft,
     // "capability-issue").
-    bob.register_session_mailbox(&alice_id, &transport).unwrap();
-    let cap = bob.issue_deposit_capability(&alice_id, &transport).unwrap();
+    bob.register_session_mailbox(&alice.as_peer().unwrap(), &transport)
+        .unwrap();
+    let cap = bob
+        .issue_deposit_capability(&alice.as_peer().unwrap(), &transport)
+        .unwrap();
 
     // First deposit: a fresh sequence and a verifiable receipt.
     let ack = alice

@@ -1013,18 +1013,17 @@ impl Client {
         if account == self.account_id()?.as_slice() {
             return Ok(vec![self.identity.device_sig_public()?.to_bytes()]);
         }
-        let session = self
-            .sessions
-            .get(&hex::encode(account))
-            .ok_or_else(|| Error::NotFound("room: no session with that member".into()))?;
-        if session.peer_signers.is_empty() {
-            return Err(Error::NotFound(
-                "room: that member's device keys are not verified yet (first contact records them)"
-                    .into(),
-            ));
-        }
-        session
+        let signers = self
             .peer_signers
+            .get(&hex::encode(account))
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                Error::NotFound(
+                    "room: that member's device keys are not verified yet (first contact records them)"
+                        .into(),
+                )
+            })?;
+        signers
             .iter()
             .map(|h| hex::decode(h).map_err(|e| err(e.to_string())))
             .collect()
