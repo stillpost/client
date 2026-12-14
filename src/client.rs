@@ -293,6 +293,11 @@ pub struct Session {
     /// the fetch path performs it.
     #[serde(default)]
     pub pending_rotation: bool,
+    /// The peer's active device signature keys (hex), from its roster in
+    /// a locator record this client verified (first contact). Signed
+    /// rooms take their members' signers from here.
+    #[serde(default)]
+    pub peer_signers: Vec<String>,
 }
 
 impl Session {
@@ -318,6 +323,7 @@ impl Session {
             my_mailbox_key: None,
             pending_rotation: false,
             last_rekey_at: now_secs(),
+            peer_signers: Vec::new(),
         }
     }
 
@@ -411,6 +417,9 @@ struct State {
     /// module).
     #[serde(default)]
     room_states: BTreeMap<String, String>,
+    /// The ack log, each entry the hex of its CBOR.
+    #[serde(default)]
+    ack_log: Vec<String>,
     /// The account's homes, in the order the user set them. Empty is a
     /// valid account: it reaches nobody until a home is added.
     #[serde(default)]
@@ -453,6 +462,9 @@ pub struct Client {
     pub canaries: BTreeMap<String, u64>,
     /// Room states by room id hex (room module).
     pub room_states: BTreeMap<String, String>,
+    /// This device's recent fetches and acks, for the sync blob's ack
+    /// log (relay draft, "Divergence receipts"), newest last.
+    pub ack_log: Vec<pamp::AckLogEntry>,
     /// The account's homes, in the user's order (`homes`, `add_home`,
     /// `remove_home`).
     homes: Vec<String>,
@@ -490,6 +502,10 @@ fn fill_for(base: usize, target: usize) -> Option<usize> {
     };
     pick(room).or_else(|| room.checked_sub(1).and_then(pick))
 }
+
+/// Ack log entries kept (relay draft, "Divergence receipts": the log is
+/// for recent loss attribution, not history).
+pub const ACK_LOG_MAX: usize = 512;
 
 /// What one probe of a home found (relay draft, "Probes"). Every entry
 /// in `violations` is a broken expectation the caller reports loudly
@@ -548,6 +564,7 @@ impl Client {
             kt_heads: BTreeMap::new(),
             canaries: BTreeMap::new(),
             room_states: BTreeMap::new(),
+            ack_log: Vec::new(),
             homes,
         };
         client.save()?;
@@ -584,6 +601,13 @@ impl Client {
             kt_heads: state.kt_heads,
             canaries: state.canaries,
             room_states: state.room_states,
+            ack_log: state
+                .ack_log
+                .iter()
+                .filter_map(|h| hex_decode(h).ok())
+                .filter_map(|b| pamp::cbor::decode(&b).ok())
+                .filter_map(|v| pamp::AckLogEntry::from_value(&v).ok())
+                .collect(),
             homes: state.homes,
         };
         if !client.identity.has_keys() {
@@ -623,6 +647,12 @@ impl Client {
             kt_heads: self.kt_heads.clone(),
             canaries: self.canaries.clone(),
             room_states: self.room_states.clone(),
+            ack_log: self
+                .ack_log
+                .iter()
+                .filter_map(|e| pamp::cbor::encode(&e.to_value()).ok())
+                .map(|b| hex_encode(&b))
+                .collect(),
             homes: self.homes.clone(),
         }
     }
@@ -977,6 +1007,32 @@ impl Client {
         }
     }
 
+    /// Records one acknowledgement in the ack log: the home, the mailbox
+    /// commitment (`SHA-512("pamp/ack/mailbox/1" || token)` cut to 32,
+    /// as receipts carry it), the sequence, this device. Kept to the
+    /// newest [`ACK_LOG_MAX`] entries.
+    fn log_ack(&mut self, home_id: Option<[u8; 32]>, token: &[u8; 32], seq: u64) {
+        let (Some(home_id), Ok(device_id)) = (home_id, self.identity.device_bytes()) else {
+            return;
+        };
+        let mut h = Sha512::new();
+        h.update(b"pamp/ack/mailbox/1");
+        h.update(token);
+        let mut mailbox_commit = [0u8; 32];
+        mailbox_commit.copy_from_slice(&h.finalize()[..32]);
+        self.ack_log.push(pamp::AckLogEntry {
+            home_id,
+            mailbox_commit,
+            seq,
+            device_id,
+            epoch: 0,
+        });
+        if self.ack_log.len() > ACK_LOG_MAX {
+            let extra = self.ack_log.len() - ACK_LOG_MAX;
+            self.ack_log.drain(..extra);
+        }
+    }
+
     /// Checks a home's canary and seizure disclosures (relay draft,
     /// "Canary and seizure disclosure"). The home's key must be one this
     /// client pinned. A canary is verified under it and compared with
@@ -1149,14 +1205,10 @@ impl Client {
             .ok_or_else(|| Error::NotFound("no session with this peer".into()))
     }
 
-    /// The draft-00 session mailbox token at epoch 0, keyed by the
-    /// session's root key, with `recipient` naming the side that fetches
-    /// the mailbox, so each direction of a session has its own token
-    /// (relay draft, "Mailbox token").
-    fn session_mailbox(&self, peer: &AccountId, recipient: &AccountId) -> Result<[u8; 32]> {
-        self.session_mailbox_for(peer, recipient, &self.pinned_home_id()?)
-    }
-
+    /// The draft-00 session mailbox token at epoch 0 at a named home,
+    /// keyed by the session's root key, with `recipient` naming the side
+    /// that fetches the mailbox, so each direction of a session has its
+    /// own token (relay draft, "Mailbox token").
     fn session_mailbox_for(
         &self,
         peer: &AccountId,
@@ -1652,17 +1704,10 @@ impl Client {
         // The second home's intro mailbox, under its own token.
         if let Some(tb) = self.second_transport() {
             let id_b = self.ensure_second_pin(&tb)?;
-            let mut token_b = [0u8; 32];
-            token_b.copy_from_slice(
-                &Sha512::digest(&hex_decode(
-                    self.second_home_key
-                        .as_ref()
-                        .ok_or_else(|| Error::NotFound("no second pin".into()))?,
-                )?)[..32],
-            );
-            let _ = token_b;
+            // The record's entry for the second home, found by its id, not
+            // its position: an account lists its homes in its own order.
             let record = self.my_locator_record()?;
-            if let Some(home_b) = record.homes.get(1) {
+            if let Some(home_b) = record.homes.iter().find(|h| h.home_id == id_b) {
                 let intro_b = home_b.intro_mailbox_token;
                 crate::transport::Transport::capability_issue(
                     &tb,
@@ -1760,7 +1805,6 @@ impl Client {
         // message and the reply path").
         self.register_session_mailbox(&peer, transport)?;
         let my_pairs = self.issue_home_caps(&peer, transport)?;
-        let home_id = self.pinned_home_id()?;
         {
             let session = self
                 .sessions
@@ -1925,6 +1969,7 @@ impl Client {
             // the duplicate: acknowledge it and move on.
             if self.sessions.contains_key(&hex_encode(&sender)) {
                 transport.ack(&token, &dev, fetched.seq)?;
+                self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
                 continue;
             }
             // Decapsulate with this device's KEM key, which the record
@@ -1974,6 +2019,7 @@ impl Client {
                 Ok(content) => content,
                 Err(_) => {
                     transport.ack(&token, &dev, fetched.seq)?;
+                    self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
                     continue;
                 }
             };
@@ -1991,6 +2037,7 @@ impl Client {
                 }
             }
             transport.ack(&token, &dev, fetched.seq)?;
+            self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
         }
         // The reply path: each accepted sender gets this side's epoch-0
         // announcement back, so their replies deposit to this
@@ -2353,6 +2400,7 @@ impl Client {
                     Ok(content) => content,
                     Err(_) => {
                         transport.ack(&token, capability, fetched.seq)?;
+                        self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
                         continue;
                     }
                 };
@@ -2375,6 +2423,7 @@ impl Client {
                         }
                     }
                     transport.ack(&token, capability, fetched.seq)?;
+                    self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
                     continue;
                 }
                 if let Some(session) = self.sessions.get(&hex_encode(peer)) {
@@ -2396,6 +2445,7 @@ impl Client {
                     }
                 }
                 transport.ack(&token, capability, fetched.seq)?;
+                self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
             }
         }
         // The second home's mailboxes, when one is configured. The
@@ -2423,6 +2473,7 @@ impl Client {
                                             capability,
                                             fetched.seq,
                                         )?;
+                                        self.log_ack(Some(id_b), &token, fetched.seq);
                                         continue;
                                     }
                                 };
@@ -2452,6 +2503,7 @@ impl Client {
                                         capability,
                                         fetched.seq,
                                     )?;
+                                    self.log_ack(Some(id_b), &token, fetched.seq);
                                     continue;
                                 }
                                 if let Some(session) = self.sessions.get(&hex_encode(peer)) {
@@ -2478,6 +2530,7 @@ impl Client {
                                     capability,
                                     fetched.seq,
                                 )?;
+                                self.log_ack(Some(id_b), &token, fetched.seq);
                             }
                         }
                     }
@@ -2706,7 +2759,26 @@ impl Client {
     ) -> Result<(Lookup, DepositAck)> {
         let found = self.lookup(code, transport)?;
         let ack = self.send_first_message(&found.record, code, text, transport)?;
+        self.learn_peer_signers(&found.record)?;
         Ok((found, ack))
+    }
+
+    /// Records the active devices' signature keys from a peer's verified
+    /// locator record (its roster is signed by the peer's root), for the
+    /// signed room profile.
+    pub fn learn_peer_signers(&mut self, record: &pamp::LocatorRecord) -> Result<()> {
+        let signers: Vec<String> = record
+            .roster
+            .devices
+            .iter()
+            .filter(|d| d.status == pamp::identity::device_status::ACTIVE)
+            .map(|d| hex_encode(&d.sig_pk))
+            .collect();
+        if let Some(session) = self.sessions.get_mut(&hex_encode(&record.account_id)) {
+            session.peer_signers = signers;
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Signs a device revocation. `flavour` is 1 (retired) or 2
@@ -3003,7 +3075,7 @@ impl Client {
             watermarks,
             settings: Vec::new(),
             contact_token_salts: Vec::new(),
-            ack_log: Vec::new(),
+            ack_log: self.ack_log.clone(),
         }
     }
 }

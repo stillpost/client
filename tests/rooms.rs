@@ -177,7 +177,294 @@ async fn a_welcome_from_a_non_creator_is_refused() {
         let dev = carol.device_capability().unwrap();
         carol.receive_from(&bob_id, &t, &dev).unwrap();
         let err = carol.accept_room_welcomes().unwrap_err();
-        assert!(err.to_string().contains("creator"), "{err}");
+        assert!(err.to_string().contains("admitted"), "{err}");
         let _ = room;
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn members_join_late_and_leave_by_commit() {
+    let url = spawn_relay().await;
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    tokio::task::block_in_place(|| {
+        let t = HttpTransport::new(&url);
+        let mut alice = client(&url, &dirs[0], "alice");
+        let mut bob = client(&url, &dirs[1], "bob");
+        let mut carol = client(&url, &dirs[2], "carol");
+        pair(&mut alice, &mut bob, &t);
+        pair(&mut alice, &mut carol, &t);
+        let (alice_id, bob_id, carol_id) = (
+            alice.account_id().unwrap(),
+            bob.account_id().unwrap(),
+            carol.account_id().unwrap(),
+        );
+
+        // A room of two: a tree of width two.
+        let room = alice.create_room_at(&[bob_id], &url, &t).unwrap();
+        let dev = bob.device_capability().unwrap();
+        bob.receive_from(&alice_id, &t, &dev).unwrap();
+        bob.accept_room_welcomes().unwrap();
+        alice.room_send(&room, "before carol").unwrap();
+
+        // Carol joins: leaf 2, so the tree grows to width four.
+        assert_eq!(alice.room_add_member(&room, &carol_id, &t).unwrap(), 2);
+        let dev = carol.device_capability().unwrap();
+        carol.receive_from(&alice_id, &t, &dev).unwrap();
+        assert_eq!(carol.accept_room_welcomes().unwrap(), vec![room]);
+        assert_eq!(carol.room_epoch(&room).unwrap(), 2);
+        assert_eq!(carol.room_members(&room).unwrap().len(), 3);
+        // Bob follows the add; he reads what was sent before it.
+        assert_eq!(
+            texts(&bob.room_receive(&room).unwrap()),
+            vec!["before carol"]
+        );
+        assert_eq!(bob.room_members(&room).unwrap().len(), 3);
+        // Carol reads nothing from before she joined, then talks.
+        assert!(carol.room_receive(&room).unwrap().is_empty());
+        carol.room_send(&room, "carol here").unwrap();
+        assert_eq!(texts(&bob.room_receive(&room).unwrap()), vec!["carol here"]);
+        assert_eq!(
+            texts(&alice.room_receive(&room).unwrap()),
+            vec!["carol here"]
+        );
+
+        // Alice removes Bob. Bob sees the removal and stops; the next
+        // epoch's messages reach Carol only.
+        alice.room_remove_member(&room, &bob_id).unwrap();
+        assert!(bob.room_receive(&room).unwrap().is_empty());
+        alice.room_send(&room, "after bob").unwrap();
+        assert_eq!(
+            texts(&carol.room_receive(&room).unwrap()),
+            vec!["after bob"]
+        );
+        assert_eq!(carol.room_members(&room).unwrap().len(), 2);
+        assert!(
+            bob.room_receive(&room).unwrap().is_empty(),
+            "a removed member reads nothing new"
+        );
+        assert!(
+            bob.room_send(&room, "still here?").is_err(),
+            "a removed member cannot send"
+        );
+        assert!(
+            alice.room_remove_member(&room, &bob_id).is_err(),
+            "already gone"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bounded_room_publishes_a_sending_key_per_sender_per_epoch() {
+    let url = spawn_relay().await;
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    tokio::task::block_in_place(|| {
+        let t = HttpTransport::new(&url);
+        let mut alice = client(&url, &dirs[0], "alice");
+        let mut bob = client(&url, &dirs[1], "bob");
+        let mut carol = client(&url, &dirs[2], "carol");
+        pair(&mut alice, &mut bob, &t);
+        pair(&mut alice, &mut carol, &t);
+        let alice_id = alice.account_id().unwrap();
+        let room = alice
+            .create_room_with(
+                &[bob.account_id().unwrap(), carol.account_id().unwrap()],
+                &url,
+                &t,
+                stillpost_client::room::BOUNDED,
+            )
+            .unwrap();
+        for c in [&mut bob, &mut carol] {
+            let dev = c.device_capability().unwrap();
+            c.receive_from(&alice_id, &t, &dev).unwrap();
+            c.accept_room_welcomes().unwrap();
+        }
+        // The key item is internal: readers see only the messages.
+        alice.room_send(&room, "one").unwrap();
+        alice.room_send(&room, "two").unwrap();
+        bob.room_send(&room, "three").unwrap();
+        assert_eq!(
+            texts(&carol.room_receive(&room).unwrap()),
+            vec!["one", "two", "three"]
+        );
+        assert_eq!(texts(&bob.room_receive(&room).unwrap()), vec!["one", "two"]);
+
+        // A new epoch needs a new sending key; it is published again.
+        carol.room_self_update(&room).unwrap();
+        alice.room_receive(&room).unwrap();
+        bob.room_receive(&room).unwrap();
+        alice.room_send(&room, "epoch two").unwrap();
+        assert_eq!(texts(&bob.room_receive(&room).unwrap()), vec!["epoch two"]);
+        assert_eq!(
+            texts(&carol.room_receive(&room).unwrap()),
+            vec!["epoch two"]
+        );
+
+        // The keys survive a reload.
+        let mut reloaded = Client::open(bob.config.clone()).unwrap();
+        alice.room_send(&room, "after reload").unwrap();
+        assert_eq!(
+            texts(&reloaded.room_receive(&room).unwrap()),
+            vec!["after reload"]
+        );
+    });
+}
+
+/// A device's signature key, as its verified roster would list it.
+fn signer_hex(c: &Client) -> String {
+    hex::encode(c.identity.device_sig_public().unwrap().to_bytes())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_room_attributes_messages_and_commits() {
+    let url = spawn_relay().await;
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    tokio::task::block_in_place(|| {
+        let t = HttpTransport::new(&url);
+        let mut alice = client(&url, &dirs[0], "alice");
+        let mut bob = client(&url, &dirs[1], "bob");
+        let mut carol = client(&url, &dirs[2], "carol");
+        pair(&mut alice, &mut bob, &t);
+        pair(&mut alice, &mut carol, &t);
+        let (alice_id, bob_id, carol_id) = (
+            alice.account_id().unwrap(),
+            bob.account_id().unwrap(),
+            carol.account_id().unwrap(),
+        );
+        // Without verified device keys, a signed room is refused.
+        let err = alice.create_room_signed(&[bob_id], &url, &t).unwrap_err();
+        assert!(err.to_string().contains("not verified"), "{err}");
+        // As first contact would record them from the peers' rosters.
+        for (who, signer) in [(bob_id, signer_hex(&bob)), (carol_id, signer_hex(&carol))] {
+            alice
+                .sessions
+                .get_mut(&hex::encode(who))
+                .unwrap()
+                .peer_signers = vec![signer];
+        }
+        let room = alice.create_room_signed(&[bob_id], &url, &t).unwrap();
+        let dev = bob.device_capability().unwrap();
+        bob.receive_from(&alice_id, &t, &dev).unwrap();
+        bob.accept_room_welcomes().unwrap();
+        alice.room_send(&room, "signed hello").unwrap();
+        bob.room_send(&room, "signed reply").unwrap();
+        assert_eq!(
+            texts(&bob.room_receive(&room).unwrap()),
+            vec!["signed hello"]
+        );
+        assert_eq!(
+            texts(&alice.room_receive(&room).unwrap()),
+            vec!["signed reply"]
+        );
+
+        // A signed commit admits Carol; everyone follows it.
+        alice.room_add_member(&room, &carol_id, &t).unwrap();
+        let dev = carol.device_capability().unwrap();
+        carol.receive_from(&alice_id, &t, &dev).unwrap();
+        carol.accept_room_welcomes().unwrap();
+        bob.room_receive(&room).unwrap();
+        assert_eq!(bob.room_members(&room).unwrap().len(), 3);
+        // Bob's commit is signed with his key, and Alice and Carol take it.
+        assert_eq!(bob.room_self_update(&room).unwrap(), 3);
+        carol.room_send(&room, "from carol").unwrap();
+        assert_eq!(
+            texts(&alice.room_receive(&room).unwrap()),
+            vec!["from carol"]
+        );
+        assert_eq!(alice.room_epoch(&room).unwrap(), 3);
+        assert_eq!(texts(&bob.room_receive(&room).unwrap()), vec!["from carol"]);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_ds_is_replaced_by_the_next_candidate() {
+    // Two DS homes; the first can be shut down.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ds0 = format!("http://{}", listener.local_addr().unwrap());
+    let relay0 = stillpost_relay::Relay::new()
+        .with_home_key(&[0x7b; 153])
+        .unwrap();
+    let server0 =
+        tokio::spawn(async move { axum::serve(listener, relay0.router()).await.unwrap() });
+    let ds1 = spawn_relay().await;
+    let home = spawn_relay().await;
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut alice, mut bob, room) = tokio::task::block_in_place(|| {
+        let t = HttpTransport::new(&home);
+        let mut alice = client(&home, &dirs[0], "alice");
+        let mut bob = client(&home, &dirs[1], "bob");
+        pair(&mut alice, &mut bob, &t);
+        let alice_id = alice.account_id().unwrap();
+        let room = alice
+            .create_room_with_candidates(
+                &[bob.account_id().unwrap()],
+                &[&ds0, &ds1],
+                &t,
+                stillpost_client::room::MAC_ONLY,
+                stillpost_client::room::COLLECTIVE,
+            )
+            .unwrap();
+        let dev = bob.device_capability().unwrap();
+        bob.receive_from(&alice_id, &t, &dev).unwrap();
+        bob.accept_room_welcomes().unwrap();
+        alice.room_send(&room, "on ds0").unwrap();
+        assert_eq!(texts(&bob.room_receive(&room).unwrap()), vec!["on ds0"]);
+        (alice, bob, room)
+    });
+
+    // The serving DS goes away.
+    server0.abort();
+    let _ = server0.await;
+
+    tokio::task::block_in_place(|| {
+        assert!(alice.room_send(&room, "lost").is_err(), "the DS is gone");
+        let now = alice.room_takeover(&room).unwrap();
+        assert_eq!(now, ds1.trim_end_matches('/'));
+        assert_eq!(alice.room_epoch(&room).unwrap(), 2);
+        alice.room_send(&room, "on ds1").unwrap();
+        // Bob's DS fails for him too; he finds the takeover at the next
+        // candidate and follows.
+        assert_eq!(texts(&bob.room_receive(&room).unwrap()), vec!["on ds1"]);
+        assert_eq!(bob.room_epoch(&room).unwrap(), 2);
+        bob.room_send(&room, "bob on ds1").unwrap();
+        assert_eq!(
+            texts(&alice.room_receive(&room).unwrap()),
+            vec!["bob on ds1"]
+        );
+        // There is no third candidate.
+        assert!(alice.room_takeover(&room).is_err());
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn members_derive_the_same_room_call_keys_and_outsiders_do_not() {
+    let url = spawn_relay().await;
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    tokio::task::block_in_place(|| {
+        let t = HttpTransport::new(&url);
+        let mut alice = client(&url, &dirs[0], "alice");
+        let mut bob = client(&url, &dirs[1], "bob");
+        pair(&mut alice, &mut bob, &t);
+        let alice_id = alice.account_id().unwrap();
+        let room = alice
+            .create_room_at(&[bob.account_id().unwrap()], &url, &t)
+            .unwrap();
+        let dev = bob.device_capability().unwrap();
+        bob.receive_from(&alice_id, &t, &dev).unwrap();
+        bob.accept_room_welcomes().unwrap();
+        let a = alice.room_call_base(&room).unwrap();
+        assert_eq!(a, bob.room_call_base(&room).unwrap());
+        assert_eq!(
+            pamp::calls::call_key(&a, 0),
+            pamp::calls::call_key(&bob.room_call_base(&room).unwrap(), 0)
+        );
+        // A new epoch, a new base.
+        bob.room_self_update(&room).unwrap();
+        alice.room_receive(&room).unwrap();
+        let a2 = alice.room_call_base(&room).unwrap();
+        assert_ne!(a, a2);
+        assert_eq!(a2, bob.room_call_base(&room).unwrap());
+        // The ack log saw the 1:1 fetch that carried the welcome.
+        assert!(!bob.ack_log.is_empty());
+        assert!(!bob.sync_payload().ack_log.is_empty());
     });
 }

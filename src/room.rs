@@ -50,11 +50,27 @@
 //!   self-update (rooms draft, "Automatic self-update") is what heals
 //!   it, and a member SHOULD self-update in its first epoch.
 //!
-//! Limits of this pass: the collective MAC-only profile only (not the
-//! bounded mode's sender keys or the signed profile); the creation
-//! commit is not MAC'd (the welcome is authenticated by the 1:1
-//! session); the member list is fixed at creation (no add or remove
-//! yet); DS takeover is not driven.
+//! Profiles and modes: MAC-only collective (default), MAC-only bounded
+//! (a sender-epoch-key item, type 18, per sender per epoch, the first
+//! one kept; messages then carry `HMAC(sending key,
+//! "pamp/room/app-bounded/1" || ...)`), and signed (a device signature,
+//! field 5 of the room message, over `"pamp/room/signed/1" || epoch ||
+//! nonce || ct`, beside the collective tag; commits signed with the
+//! composite key; member signers come from verified rosters).
+//!
+//! Membership: adds and removes ride commits. A commit-log item carries
+//! `{3: [[leaf, account, leaf public, [signer keys]]], 4: [removed
+//! leaf], 5: tag, 6: signature}`; the tree doubles when an add needs a
+//! leaf past its width. A removed member sees the commit and stops.
+//!
+//! DS takeover: the creator's candidate list `[[url, home key]]` travels
+//! in the welcome (fields 14, 15); a takeover commit names the next
+//! index in field 8 and is posted to that candidate's log for the
+//! epoch, where members look when the serving DS fails or holds no
+//! commit. Pinned for -01: the list is authenticated by the 1:1 session
+//! that carries the welcome, not by a separate owner signature.
+//!
+//! Not in this pass: the MLS interop profile and channels.
 
 use std::collections::BTreeMap;
 
@@ -82,11 +98,142 @@ pub struct RoomState {
     pub members: BTreeMap<u64, Vec<u8>>,
     pub ds_url: String,
     pub ds_key: Vec<u8>,
+    /// The DS candidate list, `(URL, home key)` in priority order, as the
+    /// creator set it (rooms draft, "Candidate list"); the current DS is
+    /// `candidates[ds_index]`.
+    pub candidates: Vec<(String, Vec<u8>)>,
+    pub ds_index: u64,
     pub roster_version: u64,
     /// The previous epoch's tree and member state, kept so messages
     /// deposited just before a commit are still read.
     pub prev: Option<(EpochTree, MemberState)>,
+    /// Set when a commit removed this member: the room is read-only
+    /// history from then on.
+    pub left: bool,
+    /// `room_auth_mode`: collective (1) or bounded (2), fixed at creation.
+    pub auth_mode: u64,
+    /// Bounded mode: this member's sending key and the epoch it is for.
+    pub own_key: Option<(u64, [u8; 32])>,
+    /// Bounded mode: the first sending key each sender published, by
+    /// (epoch, sender account), for the current and previous epochs.
+    pub peer_keys: BTreeMap<(u64, Vec<u8>), [u8; 32]>,
+    /// `room_profile`: MAC-only (2) or signed (1), fixed at creation.
+    pub profile: u64,
+    /// Signed profile: each leaf's device signature keys, from the
+    /// member's verified roster.
+    pub signers: BTreeMap<u64, Vec<Vec<u8>>>,
 }
+
+fn candidates_value(c: &[(String, Vec<u8>)]) -> Value {
+    Value::Array(
+        c.iter()
+            .map(|(u, k)| Value::Array(vec![Value::Text(u.clone()), Value::Bytes(k.clone())]))
+            .collect(),
+    )
+}
+
+fn candidates_from(v: &Value) -> Result<Vec<(String, Vec<u8>)>> {
+    let Value::Array(items) = v else {
+        return Err(err("room: candidates are not an array"));
+    };
+    items
+        .iter()
+        .map(|i| match i {
+            Value::Array(p) => match p.as_slice() {
+                [Value::Text(u), Value::Bytes(k)] => Ok((u.clone(), k.clone())),
+                _ => Err(err("room: a malformed DS candidate")),
+            },
+            _ => Err(err("room: a malformed DS candidate")),
+        })
+        .collect()
+}
+
+impl RoomState {
+    /// This state moved to DS candidate `index`.
+    fn at_candidate(&self, index: u64) -> Option<RoomState> {
+        let (url, key) = self.candidates.get(index as usize)?.clone();
+        Some(RoomState {
+            ds_url: url,
+            ds_key: key,
+            ds_index: index,
+            ..self.clone()
+        })
+    }
+}
+
+/// The signed room profile: per-message and per-commit signatures.
+pub const SIGNED: u64 = pamp::rooms::room_profile::SIGNED;
+/// The deniable MAC-only room profile (the default).
+pub const MAC_ONLY: u64 = pamp::rooms::room_profile::MAC_ONLY;
+
+fn signers_value(s: &BTreeMap<u64, Vec<Vec<u8>>>) -> Value {
+    Value::Array(
+        s.iter()
+            .map(|(l, pks)| {
+                Value::Array(vec![
+                    Value::Uint(*l),
+                    Value::Array(pks.iter().map(|p| Value::Bytes(p.clone())).collect()),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn pk_list(v: &Value) -> Result<Vec<Vec<u8>>> {
+    match v {
+        Value::Array(items) => items
+            .iter()
+            .map(|p| match p {
+                Value::Bytes(b) => Ok(b.clone()),
+                _ => Err(err("room: a signer key is not bytes")),
+            })
+            .collect(),
+        _ => Err(err("room: signer keys are not an array")),
+    }
+}
+
+fn signers_from(v: &Value) -> Result<BTreeMap<u64, Vec<Vec<u8>>>> {
+    let Value::Array(items) = v else {
+        return Err(err("room: signers are not an array"));
+    };
+    let mut out = BTreeMap::new();
+    for item in items {
+        match item {
+            Value::Array(pair) if pair.len() == 2 => match &pair[0] {
+                Value::Uint(l) => {
+                    out.insert(*l, pk_list(&pair[1])?);
+                }
+                _ => return Err(err("room: a signer entry is malformed")),
+            },
+            _ => return Err(err("room: a signer entry is malformed")),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `sig` over `msg` verifies under any of `pks`.
+fn signed_by_any(pks: &[Vec<u8>], msg: &[u8], sig: &[u8]) -> bool {
+    pks.iter().any(|pk| {
+        pamp::crypto::DeviceSigPublicKey::from_bytes(pk)
+            .and_then(|k| pamp::crypto::device_verify(&k, msg, sig))
+            .is_ok()
+    })
+}
+
+/// What a signed room message's signature covers:
+/// `"pamp/room/signed/1" || uint64be(epoch) || nonce || ciphertext`.
+fn signed_input(epoch: u64, nonce: &[u8], ct: &[u8]) -> Vec<u8> {
+    let mut m = b"pamp/room/signed/1".to_vec();
+    m.extend_from_slice(&be(epoch));
+    m.extend_from_slice(nonce);
+    m.extend_from_slice(ct);
+    m
+}
+
+/// The collective authenticity mode.
+pub const COLLECTIVE: u64 = pamp::rooms::room_auth_mode::COLLECTIVE;
+/// The bounded authenticity mode.
+pub const BOUNDED: u64 = pamp::rooms::room_auth_mode::BOUNDED;
 
 /// A message read from a room.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,19 +409,176 @@ fn publics_from(v: &Value) -> Result<PathPublics> {
     Ok(out)
 }
 
-fn log_item(commit: &TreeCommit, publics: &PathPublics) -> Value {
-    Value::Map(vec![
-        (Value::Uint(1), commit.to_value()),
-        (Value::Uint(2), publics_value(publics)),
-    ])
+/// A member added by a commit: its leaf, account id and leaf public key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Added {
+    pub leaf: u64,
+    pub account: Vec<u8>,
+    pub public: Vec<u8>,
+    /// Signed rooms: the member's device signature keys; empty otherwise.
+    pub signers: Vec<Vec<u8>>,
 }
 
-fn log_item_from(v: &Value) -> Result<(TreeCommit, PathPublics)> {
-    let mut r = MapReader::new(v, "room commit-log item")?;
-    let commit = TreeCommit::from_value(r.req(1)?)?;
-    let publics = publics_from(r.req(2)?)?;
-    r.finish()?;
-    Ok((commit, publics))
+/// A commit-log item: `{1: tree-commit, 2: path publics, 3: [added
+/// [leaf, account, public]], 4: [removed leaf], 5: tag}`. The tag is
+/// `HMAC-SHA-512(K_room_mac, "pamp/room/log/1" || encode({1..4}))` cut
+/// to 32 bytes, under the MAC of the epoch the commit leaves: the
+/// commit's own MAC covers the tree, and this one also covers whose
+/// leaves were added and removed (pinned for -01).
+#[derive(Clone, Debug)]
+struct LogItem {
+    commit: TreeCommit,
+    publics: PathPublics,
+    added: Vec<Added>,
+    removed: Vec<u64>,
+    /// Signed profile: the committer's device signature over
+    /// `"pamp/room/log/1" || encode({1..4})`, field 6.
+    sig: Option<Vec<u8>>,
+}
+
+impl LogItem {
+    fn body(&self) -> Vec<(Value, Value)> {
+        vec![
+            (Value::Uint(1), self.commit.to_value()),
+            (Value::Uint(2), publics_value(&self.publics)),
+            (
+                Value::Uint(3),
+                Value::Array(
+                    self.added
+                        .iter()
+                        .map(|a| {
+                            Value::Array(vec![
+                                Value::Uint(a.leaf),
+                                Value::Bytes(a.account.clone()),
+                                Value::Bytes(a.public.clone()),
+                                Value::Array(
+                                    a.signers.iter().map(|p| Value::Bytes(p.clone())).collect(),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                Value::Uint(4),
+                Value::Array(self.removed.iter().map(|l| Value::Uint(*l)).collect()),
+            ),
+        ]
+    }
+
+    fn tag(&self, room_mac: &[u8; 32]) -> Result<[u8; 32]> {
+        let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(room_mac).expect("any key length");
+        mac.update(b"pamp/room/log/1");
+        mac.update(&encode(&Value::Map(self.body()))?);
+        Ok(arr32(mac.finalize().into_bytes().to_vec()))
+    }
+
+    fn signed_input(&self) -> Result<Vec<u8>> {
+        let mut m = b"pamp/room/log/1".to_vec();
+        m.extend_from_slice(&encode(&Value::Map(self.body()))?);
+        Ok(m)
+    }
+
+    fn encode(&self, room_mac: &[u8; 32]) -> Result<Vec<u8>> {
+        let mut m = self.body();
+        m.push((Value::Uint(5), Value::Bytes(self.tag(room_mac)?.to_vec())));
+        if let Some(sig) = &self.sig {
+            m.push((Value::Uint(6), Value::Bytes(sig.clone())));
+        }
+        Ok(encode(&Value::Map(m))?)
+    }
+
+    /// Parses an item; `room_mac` is `None` for the creation commit in a
+    /// welcome, which the 1:1 session authenticates.
+    fn decode(v: &Value, room_mac: Option<&[u8; 32]>) -> Result<Self> {
+        let mut r = MapReader::new(v, "room commit-log item")?;
+        let commit = TreeCommit::from_value(r.req(1)?)?;
+        let publics = publics_from(r.req(2)?)?;
+        let mut added = Vec::new();
+        for a in r.array(3)? {
+            match a {
+                Value::Array(t) => match t.as_slice() {
+                    [Value::Uint(l), Value::Bytes(acc), Value::Bytes(pk), signers] => {
+                        added.push(Added {
+                            leaf: *l,
+                            account: acc.clone(),
+                            public: pk.clone(),
+                            signers: pk_list(signers)?,
+                        })
+                    }
+                    _ => return Err(err("room: a malformed added member")),
+                },
+                _ => return Err(err("room: a malformed added member")),
+            }
+        }
+        let mut removed = Vec::new();
+        for l in r.array(4)? {
+            match l {
+                Value::Uint(l) => removed.push(*l),
+                _ => return Err(err("room: a malformed removed leaf")),
+            }
+        }
+        let tag: [u8; 32] = r.fixed(5)?;
+        let sig = r.opt_bytes(6)?.map(<[u8]>::to_vec);
+        r.finish()?;
+        let item = LogItem {
+            commit,
+            publics,
+            added,
+            removed,
+            sig,
+        };
+        if let Some(k) = room_mac {
+            let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(k).expect("any key length");
+            mac.update(b"pamp/room/log/1");
+            mac.update(&encode(&Value::Map(item.body()))?);
+            mac.verify_truncated_left(&tag).map_err(|_| {
+                Error::Crypto("room: a commit-log item does not authenticate".into())
+            })?;
+        }
+        Ok(item)
+    }
+
+    /// Applies the item's roster changes to the tree and member list as
+    /// they stood before the commit: the tree grows to fit, added leaves
+    /// get their public keys, removed leaves and their paths are blanked.
+    fn apply(
+        &self,
+        tree: &mut EpochTree,
+        members: &mut BTreeMap<u64, Vec<u8>>,
+        signers: &mut BTreeMap<u64, Vec<Vec<u8>>>,
+    ) -> Result<()> {
+        for a in &self.added {
+            while a.leaf >= tree.width {
+                grow(tree);
+            }
+            if members.contains_key(&a.leaf) {
+                return Err(err("room: an add names a leaf already in use"));
+            }
+            tree.set_leaf(a.leaf, a.public.clone())?;
+            members.insert(a.leaf, a.account.clone());
+            if !a.signers.is_empty() {
+                signers.insert(a.leaf, a.signers.clone());
+            }
+        }
+        for l in &self.removed {
+            if members.remove(l).is_none() {
+                return Err(err("room: a removal names an empty leaf"));
+            }
+            signers.remove(l);
+            tree.blank_leaf(*l);
+        }
+        Ok(())
+    }
+}
+
+/// Doubles a tree's width. In the array layout (leaf i at 2i, root at
+/// width-1) every existing node keeps its index; the old tree becomes
+/// the new root's left subtree.
+fn grow(tree: &mut EpochTree) {
+    let width = tree.width * 2;
+    tree.nodes.resize((2 * width - 1) as usize, None);
+    tree.width = width;
 }
 
 fn members_value(m: &BTreeMap<u64, Vec<u8>>) -> Value {
@@ -321,6 +625,39 @@ impl RoomState {
                 Value::Array(vec![tree_value(tree), member_value(me)]),
             ));
         }
+        if self.left {
+            m.push((Value::Uint(9), Value::Bool(true)));
+        }
+        m.push((Value::Uint(10), Value::Uint(self.auth_mode)));
+        m.push((Value::Uint(13), Value::Uint(self.profile)));
+        m.push((Value::Uint(15), candidates_value(&self.candidates)));
+        m.push((Value::Uint(16), Value::Uint(self.ds_index)));
+        if !self.signers.is_empty() {
+            m.push((Value::Uint(14), signers_value(&self.signers)));
+        }
+        if let Some((e, k)) = &self.own_key {
+            m.push((
+                Value::Uint(11),
+                Value::Array(vec![Value::Uint(*e), Value::Bytes(k.to_vec())]),
+            ));
+        }
+        if !self.peer_keys.is_empty() {
+            m.push((
+                Value::Uint(12),
+                Value::Array(
+                    self.peer_keys
+                        .iter()
+                        .map(|((e, a), k)| {
+                            Value::Array(vec![
+                                Value::Uint(*e),
+                                Value::Bytes(a.clone()),
+                                Value::Bytes(k.to_vec()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ));
+        }
         Value::Map(m)
     }
 
@@ -340,6 +677,40 @@ impl RoomState {
             Some(_) => return Err(err("room: the previous epoch is malformed")),
             None => None,
         };
+        let left = r.opt_bool(9)?.unwrap_or(false);
+        let auth_mode = r.opt_uint(10)?.unwrap_or(COLLECTIVE);
+        let own_key = match r.opt(11) {
+            Some(Value::Array(p)) => match p.as_slice() {
+                [Value::Uint(e), Value::Bytes(k)] if k.len() == 32 => Some((*e, arr32(k.clone()))),
+                _ => return Err(err("room: the own sending key is malformed")),
+            },
+            Some(_) => return Err(err("room: the own sending key is malformed")),
+            None => None,
+        };
+        let mut peer_keys = BTreeMap::new();
+        if let Some(Value::Array(items)) = r.opt(12) {
+            for item in items {
+                match item {
+                    Value::Array(t) => match t.as_slice() {
+                        [Value::Uint(e), Value::Bytes(a), Value::Bytes(k)] if k.len() == 32 => {
+                            peer_keys.insert((*e, a.clone()), arr32(k.clone()));
+                        }
+                        _ => return Err(err("room: a sending key is malformed")),
+                    },
+                    _ => return Err(err("room: a sending key is malformed")),
+                }
+            }
+        }
+        let profile = r.opt_uint(13)?.unwrap_or(MAC_ONLY);
+        let candidates = match r.opt(15) {
+            Some(v) => candidates_from(v)?,
+            None => vec![(ds_url.clone(), ds_key.clone())],
+        };
+        let ds_index = r.opt_uint(16)?.unwrap_or(0);
+        let signers = match r.opt(14) {
+            Some(v) => signers_from(v)?,
+            None => BTreeMap::new(),
+        };
         r.finish()?;
         Ok(RoomState {
             room_id,
@@ -348,8 +719,16 @@ impl RoomState {
             members,
             ds_url,
             ds_key,
+            candidates,
+            ds_index,
             roster_version,
             prev,
+            left,
+            auth_mode,
+            own_key,
+            peer_keys,
+            profile,
+            signers,
         })
     }
 
@@ -422,7 +801,13 @@ impl RoomState {
         self.verify_ack(&ack, &req)
     }
 
-    fn seal_message(&self, sender: &[u8], content: &pamp::Content) -> Result<Vec<u8>> {
+    fn seal_message(
+        &self,
+        sender: &[u8],
+        content: &pamp::Content,
+        bounded: Option<&[u8; 32]>,
+        signer: Option<&pamp::crypto::DeviceSigSecretKey>,
+    ) -> Result<Vec<u8>> {
         let keys = self.keys()?;
         let epoch = self.me.epoch;
         let plain = encode(&Value::Map(vec![
@@ -441,19 +826,40 @@ impl RoomState {
                 },
             )
             .map_err(|_| err("room: encryption failed"))?;
-        let tag = app_tag(&keys, epoch, &nonce, &ct);
-        Ok(encode(&Value::Map(vec![
+        let tag = match bounded {
+            Some(k) => bounded_tag(k, epoch, &nonce, &ct),
+            None => app_tag(&keys, epoch, &nonce, &ct),
+        };
+        let mut m = vec![
             (Value::Uint(1), Value::Uint(epoch)),
             (Value::Uint(2), Value::Bytes(nonce.to_vec())),
-            (Value::Uint(3), Value::Bytes(ct)),
+            (Value::Uint(3), Value::Bytes(ct.clone())),
             (Value::Uint(4), Value::Bytes(tag.to_vec())),
-        ]))?)
+        ];
+        // The signed profile: a device signature, field 5 (pinned for
+        // -01), beside the collective tag that keeps outsiders out.
+        if let Some(sk) = signer {
+            let sig = pamp::crypto::device_sign(sk, &signed_input(epoch, &nonce, &ct));
+            m.push((Value::Uint(5), Value::Bytes(sig)));
+        }
+        Ok(encode(&Value::Map(m))?)
     }
 }
 
-/// Opens a room message under one epoch's keys: the tag first, then the
-/// AEAD. Returns `None` for anything that does not authenticate.
-fn open_message(keys: &EpochKeys, epoch: u64, body: &[u8]) -> Option<RoomMessage> {
+/// A decrypted room message, its tag not yet checked.
+struct Opened {
+    msg: RoomMessage,
+    nonce: [u8; 12],
+    ct: Vec<u8>,
+    tag: [u8; 32],
+    sig: Option<Vec<u8>>,
+}
+
+/// Decrypts a room message under one epoch's AEAD key. The tag is
+/// checked by the caller: under the collective key, or in bounded mode
+/// under the sending key of the sender the plaintext names. Outsiders
+/// fail here already, since the AEAD key is the epoch's.
+fn open_message(keys: &EpochKeys, epoch: u64, body: &[u8]) -> Option<Opened> {
     let v = decode(body).ok()?;
     let mut r = MapReader::new(&v, "room-message").ok()?;
     if r.uint(1).ok()? != epoch {
@@ -462,13 +868,8 @@ fn open_message(keys: &EpochKeys, epoch: u64, body: &[u8]) -> Option<RoomMessage
     let nonce: [u8; 12] = r.fixed(2).ok()?;
     let ct = r.bytes(3).ok()?.to_vec();
     let tag: [u8; 32] = r.fixed(4).ok()?;
+    let sig = r.opt_bytes(5).ok()?.map(<[u8]>::to_vec);
     r.finish().ok()?;
-    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(&keys.room_mac).ok()?;
-    mac.update(b"pamp/room/app/1");
-    mac.update(&be(epoch));
-    mac.update(&nonce);
-    mac.update(&ct);
-    mac.verify_truncated_left(&tag).ok()?;
     let cipher = Aes256Gcm::new_from_slice(&keys.aead).ok()?;
     let plain = cipher
         .decrypt(
@@ -484,7 +885,29 @@ fn open_message(keys: &EpochKeys, epoch: u64, body: &[u8]) -> Option<RoomMessage
     let sender = pr.bytes(1).ok()?.to_vec();
     let content = pamp::Content::from_value(pr.req(2).ok()?).ok()?;
     pr.finish().ok()?;
-    Some(RoomMessage { sender, content })
+    Some(Opened {
+        msg: RoomMessage { sender, content },
+        nonce,
+        ct,
+        tag,
+        sig,
+    })
+}
+
+/// The bounded mode's tag: `HMAC-SHA-512(sending key,
+/// "pamp/room/app-bounded/1" || uint64be(epoch) || nonce || ct)` cut to
+/// 32 bytes (pinned for -01; the Tamarin model's `'pamp/room/app-bounded'`).
+fn bounded_tag(key: &[u8; 32], epoch: u64, nonce: &[u8], ct: &[u8]) -> [u8; 32] {
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key).expect("any key length");
+    mac.update(b"pamp/room/app-bounded/1");
+    mac.update(&be(epoch));
+    mac.update(nonce);
+    mac.update(ct);
+    arr32(mac.finalize().into_bytes().to_vec())
+}
+
+fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 impl Client {
@@ -518,6 +941,22 @@ impl Client {
         Ok(self.room_state(room_id)?.members)
     }
 
+    /// The call base for a call in this room at its current epoch (calls
+    /// draft: `HKDF-Expand(K_exporter, "pamp/call/1" || room-id, 64)`).
+    /// Every member derives the same base; per-sender media keys and the
+    /// hourly rotation follow from it in `pamp::calls`. A commit during
+    /// the call changes the epoch, and members move to the new base.
+    pub fn room_call_base(&self, room_id: &[u8; 32]) -> Result<pamp::calls::CallBase> {
+        let state = self.room_state(room_id)?;
+        if state.left {
+            return Err(err("room: this account was removed"));
+        }
+        Ok(pamp::calls::CallBase::room(
+            &state.keys()?.exporter,
+            room_id,
+        ))
+    }
+
     /// The room's current epoch.
     pub fn room_epoch(&self, room_id: &[u8; 32]) -> Result<u64> {
         Ok(self.room_state(room_id)?.me.epoch)
@@ -535,9 +974,122 @@ impl Client {
         ds_url: &str,
         transport: &dyn Transport,
     ) -> Result<[u8; 32]> {
+        self.create_room_with(members, ds_url, transport, COLLECTIVE)
+    }
+
+    /// As [`Self::create_room_at`], choosing the MAC-only profile's
+    /// authenticity mode: [`COLLECTIVE`] or [`BOUNDED`]. The mode is
+    /// fixed for the room's life (rooms draft).
+    pub fn create_room_with(
+        &mut self,
+        members: &[pamp::AccountId],
+        ds_url: &str,
+        transport: &dyn Transport,
+        auth_mode: u64,
+    ) -> Result<[u8; 32]> {
+        if auth_mode != COLLECTIVE && auth_mode != BOUNDED {
+            return Err(err("room: unknown authenticity mode"));
+        }
+        self.create_room_full(members, ds_url, transport, MAC_ONLY, auth_mode)
+    }
+
+    /// Creates a room under the signed profile: every message and commit
+    /// carries a device signature, so group management and messages are
+    /// attributable, not deniable (rooms draft, "Application
+    /// protection"). Every member's device keys must be known from its
+    /// verified roster (first contact records them).
+    pub fn create_room_signed(
+        &mut self,
+        members: &[pamp::AccountId],
+        ds_url: &str,
+        transport: &dyn Transport,
+    ) -> Result<[u8; 32]> {
+        self.create_room_full(members, ds_url, transport, SIGNED, COLLECTIVE)
+    }
+
+    /// The signature keys a member is known by: this device's own for
+    /// this account, otherwise the session's verified roster keys.
+    fn signers_of(&self, account: &[u8]) -> Result<Vec<Vec<u8>>> {
+        if account == self.account_id()?.as_slice() {
+            return Ok(vec![self.identity.device_sig_public()?.to_bytes()]);
+        }
+        let session = self
+            .sessions
+            .get(&hex::encode(account))
+            .ok_or_else(|| Error::NotFound("room: no session with that member".into()))?;
+        if session.peer_signers.is_empty() {
+            return Err(Error::NotFound(
+                "room: that member's device keys are not verified yet (first contact records them)"
+                    .into(),
+            ));
+        }
+        session
+            .peer_signers
+            .iter()
+            .map(|h| hex::decode(h).map_err(|e| err(e.to_string())))
+            .collect()
+    }
+
+    /// Creates a room with an explicit DS candidate list (rooms draft,
+    /// "Delivery-service takeover"): `ds_urls[0]` serves the room and the
+    /// rest, in order, take over if it fails. `profile` is [`MAC_ONLY`] or
+    /// [`SIGNED`]; `auth_mode` is [`COLLECTIVE`] or [`BOUNDED`] (MAC-only
+    /// rooms only).
+    pub fn create_room_with_candidates(
+        &mut self,
+        members: &[pamp::AccountId],
+        ds_urls: &[&str],
+        transport: &dyn Transport,
+        profile: u64,
+        auth_mode: u64,
+    ) -> Result<[u8; 32]> {
+        if ds_urls.is_empty() {
+            return Err(err("room: at least one DS"));
+        }
+        if profile != SIGNED && profile != MAC_ONLY {
+            return Err(err("room: unknown profile"));
+        }
+        if auth_mode != COLLECTIVE && auth_mode != BOUNDED {
+            return Err(err("room: unknown authenticity mode"));
+        }
+        let mut candidates = Vec::new();
+        for u in ds_urls {
+            let u = u.trim_end_matches('/').to_string();
+            let k = HttpTransport::new(u.clone()).home_key()?;
+            candidates.push((u, k));
+        }
+        self.create_room_inner(members, candidates, transport, profile, auth_mode)
+    }
+
+    fn create_room_full(
+        &mut self,
+        members: &[pamp::AccountId],
+        ds_url: &str,
+        transport: &dyn Transport,
+        profile: u64,
+        auth_mode: u64,
+    ) -> Result<[u8; 32]> {
+        self.create_room_with_candidates(members, &[ds_url], transport, profile, auth_mode)
+    }
+
+    fn create_room_inner(
+        &mut self,
+        members: &[pamp::AccountId],
+        candidates: Vec<(String, Vec<u8>)>,
+        transport: &dyn Transport,
+        profile: u64,
+        auth_mode: u64,
+    ) -> Result<[u8; 32]> {
+        let (ds_url, ds_key) = candidates[0].clone();
+        let mut signers = BTreeMap::new();
+        if profile == SIGNED {
+            signers.insert(0, self.signers_of(&self.account_id()?)?);
+            for (i, m) in members.iter().enumerate() {
+                signers.insert(i as u64 + 1, self.signers_of(m)?);
+            }
+        }
         let mut room_id = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut room_id);
-        let ds_key = HttpTransport::new(ds_url).home_key()?;
         let n = members.len() as u64 + 1;
         let mut tree = EpochTree::new(room_id, n);
         let mut leaf_secrets = Vec::new();
@@ -564,10 +1116,18 @@ impl Client {
             tree,
             me,
             members: roster.clone(),
-            ds_url: ds_url.trim_end_matches('/').to_string(),
+            ds_url: ds_url.clone(),
             ds_key: ds_key.clone(),
+            candidates: candidates.clone(),
+            ds_index: 0,
             roster_version,
             prev: None,
+            left: false,
+            auth_mode,
+            own_key: None,
+            peer_keys: BTreeMap::new(),
+            profile,
+            signers: signers.clone(),
         };
         state.ensure_mailboxes()?;
         self.put_room_state(&state)?;
@@ -581,11 +1141,28 @@ impl Client {
                     Value::Bytes(leaf_secrets[leaf as usize].to_vec()),
                 ),
                 (Value::Uint(4), tree_value(&before)),
-                (Value::Uint(5), log_item(&out.commit, &out.path_publics)),
+                (
+                    Value::Uint(5),
+                    decode(
+                        &LogItem {
+                            commit: out.commit.clone(),
+                            publics: out.path_publics.clone(),
+                            added: Vec::new(),
+                            removed: Vec::new(),
+                            sig: None,
+                        }
+                        .encode(&[0u8; 32])?,
+                    )?,
+                ),
                 (Value::Uint(6), members_value(&roster)),
                 (Value::Uint(7), Value::Text(state.ds_url.clone())),
                 (Value::Uint(8), Value::Bytes(ds_key.clone())),
                 (Value::Uint(9), Value::Uint(roster_version)),
+                (Value::Uint(11), Value::Uint(auth_mode)),
+                (Value::Uint(12), Value::Uint(profile)),
+                (Value::Uint(13), signers_value(&signers)),
+                (Value::Uint(14), candidates_value(&candidates)),
+                (Value::Uint(15), Value::Uint(0)),
             ]))?;
             let cap = self.peer_deposit_capability(peer)?;
             self.send_content(peer, CT_ROOM_WELCOME, &welcome, transport, &cap)?;
@@ -595,8 +1172,10 @@ impl Client {
 
     /// Joins every room whose welcome has arrived over a 1:1 session
     /// (content type 21, already received by `receive_from`): processes
-    /// the creation commit from the tree it was built on and stores the
-    /// room. Returns the ids of the rooms joined.
+    /// the commit that admits this member from the tree it was built on
+    /// and stores the room. The welcome must come from the account of
+    /// that commit's committer, and give this account a leaf the room's
+    /// member list assigns to it. Returns the ids of the rooms joined.
     pub fn accept_room_welcomes(&mut self) -> Result<Vec<[u8; 32]>> {
         let pending: Vec<(String, Vec<u8>)> = self
             .messages
@@ -615,18 +1194,43 @@ impl Client {
             let leaf = r.uint(2)?;
             let leaf_secret: [u8; 64] = r.fixed(3)?;
             let mut tree = tree_from(room_id, r.req(4)?)?;
-            let (commit, publics) = log_item_from(r.req(5)?)?;
+            let item = LogItem::decode(r.req(5)?, None)?;
             let members = members_from(r.req(6)?)?;
             let ds_url = r.opt_text(7)?.unwrap_or_default().to_string();
             let ds_key = r.bytes(8)?.to_vec();
             let roster_version = r.uint(9)?;
+            let epoch = r.opt_uint(10)?.unwrap_or(0);
+            let auth_mode = r.opt_uint(11)?.unwrap_or(COLLECTIVE);
+            let profile = r.opt_uint(12)?.unwrap_or(MAC_ONLY);
+            let signers = match r.opt(13) {
+                Some(v) => signers_from(v)?,
+                None => BTreeMap::new(),
+            };
+            let candidates = match r.opt(14) {
+                Some(v) => candidates_from(v)?,
+                None => vec![(ds_url.clone(), ds_key.clone())],
+            };
+            let ds_index = r.opt_uint(15)?.unwrap_or(0);
             r.finish()?;
-            // The welcome's sender must be the member at leaf 0, the
-            // committer of the creation commit, and this account must be
-            // the member at the leaf it was given.
-            if members.get(&0).map(hex::encode) != Some(from.clone()) || commit.committer != 0 {
+            if candidates.get(ds_index as usize) != Some(&(ds_url.clone(), ds_key.clone())) {
                 return Err(Error::Crypto(
-                    "room welcome: its sender is not the room's creator".into(),
+                    "room welcome: the DS is not the candidate it claims to be".into(),
+                ));
+            }
+            // A signed room must list this device among this member's
+            // signers, or nothing it sends would verify.
+            if profile == SIGNED {
+                let mine = self.identity.device_sig_public()?.to_bytes();
+                if !signers.get(&leaf).is_some_and(|pks| pks.contains(&mine)) {
+                    return Err(Error::Crypto(
+                        "room welcome: this device is not among this member's signers".into(),
+                    ));
+                }
+            }
+            let committer = members.get(&item.commit.committer).map(hex::encode);
+            if committer != Some(from.clone()) {
+                return Err(Error::Crypto(
+                    "room welcome: its sender is not the member who admitted this account".into(),
                 ));
             }
             if members.get(&leaf).map(|a| a.as_slice()) != Some(self.account_id()?.as_slice()) {
@@ -634,8 +1238,8 @@ impl Client {
                     "room welcome: the leaf it gives is not this account's".into(),
                 ));
             }
-            let mut me = MemberState::new(leaf, 0, leaf_secret);
-            pamp::groups::process_commit(&mut tree, &mut me, &commit, &publics)?;
+            let mut me = MemberState::new(leaf, epoch, leaf_secret);
+            pamp::groups::process_commit(&mut tree, &mut me, &item.commit, &item.publics)?;
             let state = RoomState {
                 room_id,
                 tree,
@@ -643,8 +1247,16 @@ impl Client {
                 members,
                 ds_url,
                 ds_key,
+                candidates,
+                ds_index,
                 roster_version,
                 prev: None,
+                left: false,
+                auth_mode,
+                own_key: None,
+                peer_keys: BTreeMap::new(),
+                profile,
+                signers,
             };
             state.ensure_mailboxes()?;
             self.put_room_state(&state)?;
@@ -657,6 +1269,9 @@ impl Client {
     /// member's mailbox of the current epoch.
     pub fn room_send(&mut self, room_id: &[u8; 32], text: &str) -> Result<()> {
         let state = self.room_state(room_id)?;
+        if state.left {
+            return Err(err("room: this account was removed"));
+        }
         let content = pamp::Content {
             content_type: 1,
             payload: text.as_bytes().to_vec(),
@@ -665,105 +1280,357 @@ impl Client {
             parent_id: 0,
             parent_author: None,
         };
-        let body = state.seal_message(&self.account_id()?, &content)?;
+        let me = self.account_id()?;
         let keys = state.keys()?;
         let home = state.home_id();
-        for leaf in state.members.keys() {
-            if *leaf == state.me.leaf {
-                continue;
+        let fan_out = |state: &RoomState, body: Vec<u8>| -> Result<()> {
+            for leaf in state.members.keys() {
+                if *leaf != state.me.leaf {
+                    state.deposit(&leaf_box(&keys, &home, *leaf), body.clone())?;
+                }
             }
-            state.deposit(&leaf_box(&keys, &home, *leaf), body.clone())?;
+            Ok(())
+        };
+        if state.profile == SIGNED {
+            let sk = self.identity.device_sig_secret()?;
+            return fan_out(&state, state.seal_message(&me, &content, None, Some(&sk))?);
         }
-        Ok(())
+        if state.auth_mode != BOUNDED {
+            return fan_out(&state, state.seal_message(&me, &content, None, None)?);
+        }
+        // Bounded mode: the first message of an epoch publishes a fresh
+        // sending key, sealed under the collective protection (rooms
+        // draft, "The MAC-only profile and its cost").
+        let epoch = state.me.epoch;
+        let mut state = state;
+        let key = match state.own_key {
+            Some((e, k)) if e == epoch => k,
+            _ => {
+                let mut k = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut k);
+                let item = pamp::Content {
+                    content_type: pamp::content::content_type::SENDER_EPOCH_KEY,
+                    payload: pamp::SenderEpochKey { key: k, epoch }.encode()?,
+                    ttl_seconds: 0,
+                    thread_id: 0,
+                    parent_id: 0,
+                    parent_author: None,
+                };
+                fan_out(&state, state.seal_message(&me, &item, None, None)?)?;
+                state.own_key = Some((epoch, k));
+                self.put_room_state(&state)?;
+                k
+            }
+        };
+        fan_out(&state, state.seal_message(&me, &content, Some(&key), None)?)
     }
 
     /// Reads a room: messages in this member's mailbox of the previous
     /// and current epochs, then the commit log, advancing through every
     /// commit that authenticates (lowest sequence first) and reading
-    /// each new epoch's mailbox in turn.
+    /// each new epoch's mailbox in turn. A commit that removes this
+    /// member ends its participation: the room is kept as history.
     pub fn room_receive(&mut self, room_id: &[u8; 32]) -> Result<Vec<RoomMessage>> {
         let mut state = self.room_state(room_id)?;
+        if state.left {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         if let Some((tree, me)) = state.prev.clone() {
-            let old = RoomState {
+            let mut old = RoomState {
                 tree,
                 me,
                 prev: None,
                 ..state.clone()
             };
-            out.extend(read_mailbox(&old)?);
+            // The previous epoch may have been at a DS that has since
+            // failed; its leftovers are then lost, not fatal.
+            if let Ok(msgs) = read_mailbox(&mut old) {
+                out.extend(msgs);
+            }
+            state.peer_keys.extend(old.peer_keys);
         }
         loop {
-            out.extend(read_mailbox(&state)?);
-            match next_commit(&state)? {
-                Some((commit, publics)) => {
-                    let mut tree = state.tree.clone();
-                    let mut me = state.me.clone();
-                    pamp::groups::process_commit(&mut tree, &mut me, &commit, &publics)?;
-                    state.prev = Some((state.tree.clone(), state.me.clone()));
-                    state.tree = tree;
-                    state.me = me;
-                    state.roster_version = commit.roster_version;
-                    state.ensure_mailboxes()?;
-                    self.put_room_state(&state)?;
+            // The current DS first. If it fails, or holds no commit, the
+            // next candidate's log for this epoch may hold a takeover
+            // commit naming it (rooms draft, "Delivery-service takeover").
+            let here = read_mailbox(&mut state).map(|m| out.extend(m));
+            let local = if here.is_ok() {
+                next_commit(&state)?
+            } else {
+                None
+            };
+            let item = match local {
+                Some(item) => item,
+                None => {
+                    let next = state.ds_index + 1;
+                    let taken = state
+                        .at_candidate(next)
+                        .and_then(|cand| next_commit(&cand).ok().flatten().map(|i| (cand, i)));
+                    match taken {
+                        Some((cand, item)) => {
+                            state = cand;
+                            item
+                        }
+                        None => {
+                            here?;
+                            break;
+                        }
+                    }
                 }
-                None => break,
+            };
+            if item.removed.contains(&state.me.leaf) {
+                state.left = true;
+                break;
             }
+            let mut tree = state.tree.clone();
+            let mut members = state.members.clone();
+            let mut signers = state.signers.clone();
+            item.apply(&mut tree, &mut members, &mut signers)?;
+            let mut me = state.me.clone();
+            pamp::groups::process_commit(&mut tree, &mut me, &item.commit, &item.publics)?;
+            state.prev = Some((state.tree.clone(), state.me.clone()));
+            state.tree = tree;
+            state.me = me;
+            state.members = members;
+            state.signers = signers;
+            state.roster_version = item.commit.roster_version;
+            let floor = state.me.epoch.saturating_sub(1);
+            state.peer_keys.retain(|(e, _), _| *e >= floor);
+            state.ensure_mailboxes()?;
+            self.put_room_state(&state)?;
         }
         self.put_room_state(&state)?;
         Ok(out)
     }
 
     /// A self-update (rooms draft, "Automatic self-update"): a fresh
-    /// leaf secret and path, committed to the current epoch's commit
-    /// log under the epoch MAC. If another member's commit for the same
-    /// epoch is lower in the log, that one wins and this one is
-    /// dropped: the room advances through theirs instead. Returns the
-    /// new epoch.
+    /// leaf secret and path, committed under the epoch MAC. Returns the
+    /// room's epoch afterwards, through this commit or, when another
+    /// member's commit was lower in the log, through that one.
     pub fn room_self_update(&mut self, room_id: &[u8; 32]) -> Result<u64> {
-        // Catch up first, so the commit leaves the latest epoch.
+        self.room_commit(room_id, Vec::new(), Vec::new())?;
+        self.room_epoch(room_id)
+    }
+
+    /// Adds `peer` (with an open 1:1 session) to a room: a fresh leaf
+    /// for it, a commit that admits it, and its welcome over the 1:1
+    /// session through `transport`. Returns the new member's leaf. Fails
+    /// if another member's commit won the epoch first; the caller tries
+    /// again from the new epoch.
+    pub fn room_add_member(
+        &mut self,
+        room_id: &[u8; 32],
+        peer: &pamp::AccountId,
+        transport: &dyn Transport,
+    ) -> Result<u64> {
         self.room_receive(room_id)?;
         let state = self.room_state(room_id)?;
+        if state
+            .members
+            .values()
+            .any(|a| a.as_slice() == peer.as_slice())
+        {
+            return Err(err("room: that account is already a member"));
+        }
+        let leaf = (0..)
+            .find(|l| !state.members.contains_key(l))
+            .expect("a free leaf");
+        let mut secret = [0u8; 64];
+        rand::rngs::OsRng.fill_bytes(&mut secret);
+        let (_, pk) = pamp::groups::derive_keypair(&secret)?;
+        let added = Added {
+            leaf,
+            account: peer.to_vec(),
+            public: pk.to_bytes(),
+            signers: if state.profile == SIGNED {
+                self.signers_of(peer)?
+            } else {
+                Vec::new()
+            },
+        };
+        let Some((item, before)) = self.room_commit(room_id, vec![added], Vec::new())? else {
+            return Err(err("room: another commit won this epoch; add again"));
+        };
+        let after = self.room_state(room_id)?;
+        let welcome = encode(&Value::Map(vec![
+            (Value::Uint(1), Value::Bytes(room_id.to_vec())),
+            (Value::Uint(2), Value::Uint(leaf)),
+            (Value::Uint(3), Value::Bytes(secret.to_vec())),
+            (Value::Uint(4), tree_value(&before)),
+            (Value::Uint(5), decode(&item.encode(&[0u8; 32])?)?),
+            (Value::Uint(6), members_value(&after.members)),
+            (Value::Uint(7), Value::Text(after.ds_url.clone())),
+            (Value::Uint(8), Value::Bytes(after.ds_key.clone())),
+            (Value::Uint(9), Value::Uint(after.roster_version)),
+            (Value::Uint(10), Value::Uint(item.commit.epoch - 1)),
+            (Value::Uint(11), Value::Uint(after.auth_mode)),
+            (Value::Uint(12), Value::Uint(after.profile)),
+            (Value::Uint(13), signers_value(&after.signers)),
+            (Value::Uint(14), candidates_value(&after.candidates)),
+            (Value::Uint(15), Value::Uint(after.ds_index)),
+        ]))?;
+        let cap = self.peer_deposit_capability(peer)?;
+        self.send_content(peer, CT_ROOM_WELCOME, &welcome, transport, &cap)?;
+        Ok(leaf)
+    }
+
+    /// Removes a member by account id: its leaf and path are blanked and
+    /// the commit's new path is wrapped to everyone else, so the removed
+    /// member cannot read the next epoch (ROOM-1). It keeps what it
+    /// could read before. Fails if another commit won the epoch first.
+    pub fn room_remove_member(&mut self, room_id: &[u8; 32], account: &[u8]) -> Result<()> {
+        self.room_receive(room_id)?;
+        let state = self.room_state(room_id)?;
+        let leaf = state
+            .members
+            .iter()
+            .find(|(_, a)| a.as_slice() == account)
+            .map(|(l, _)| *l)
+            .ok_or_else(|| Error::NotFound("room: that account is not a member".into()))?;
+        if leaf == state.me.leaf {
+            return Err(err(
+                "room: a member does not remove itself by commit; it leaves",
+            ));
+        }
+        match self.room_commit(room_id, Vec::new(), vec![leaf])? {
+            Some(_) => Ok(()),
+            None => Err(err("room: another commit won this epoch; remove again")),
+        }
+    }
+
+    /// Commits the current epoch with roster changes, posts it to the
+    /// commit log, and adopts it if it is the lowest valid entry. Returns
+    /// the item and the tree it was built on when it won, `None` when
+    /// another commit did (the room then advances through that one).
+    fn room_commit(
+        &mut self,
+        room_id: &[u8; 32],
+        added: Vec<Added>,
+        removed: Vec<u64>,
+    ) -> Result<Option<(LogItem, EpochTree)>> {
+        self.room_receive(room_id)?;
+        let state = self.room_state(room_id)?;
+        self.room_commit_at(state, added, removed, None)
+    }
+
+    /// Moves the room to the next DS candidate (rooms draft,
+    /// "Delivery-service takeover"): a commit naming the candidate's
+    /// index, posted to the candidate's log for this epoch, where the
+    /// other members look when the serving DS fails. Use it when the
+    /// serving DS is unreachable or refused. Returns the new DS URL.
+    pub fn room_takeover(&mut self, room_id: &[u8; 32]) -> Result<String> {
+        // Catch up as far as the failed DS allows (a takeover by someone
+        // else may already be waiting at the candidate).
+        let _ = self.room_receive(room_id);
+        let state = self.room_state(room_id)?;
+        let next = state.ds_index + 1;
+        let cand = state
+            .at_candidate(next)
+            .ok_or_else(|| err("room: no further DS candidate"))?;
+        cand.ensure_mailboxes()?;
+        match self.room_commit_at(cand, Vec::new(), Vec::new(), Some(next))? {
+            Some(_) => {}
+            None => {
+                // Someone else's takeover won; we followed it.
+            }
+        }
+        Ok(self.room_state(room_id)?.ds_url)
+    }
+
+    fn room_commit_at(
+        &mut self,
+        state: RoomState,
+        added: Vec<Added>,
+        removed: Vec<u64>,
+        takeover: Option<u64>,
+    ) -> Result<Option<(LogItem, EpochTree)>> {
+        let room_id = state.room_id;
+        let room_id = &room_id;
+        if state.left {
+            return Err(err("room: this account was removed"));
+        }
         let keys = state.keys()?;
         let home = state.home_id();
         let mut tree = state.tree.clone();
+        let mut members = state.members.clone();
+        let mut signers = state.signers.clone();
+        let mut item = LogItem {
+            commit: TreeCommit {
+                epoch: 0,
+                committer: state.me.leaf,
+                roster_version: 0,
+                root_binding: [0u8; 64],
+                wraps: Vec::new(),
+                auth: Vec::new(),
+                sequence: 0,
+                ds_takeover: None,
+            },
+            publics: PathPublics::new(),
+            added,
+            removed,
+            sig: None,
+        };
+        item.apply(&mut tree, &mut members, &mut signers)?;
+        let before = tree.clone();
         let mut me = state.me.clone();
         let mut fresh = [0u8; 64];
         rand::rngs::OsRng.fill_bytes(&mut fresh);
-        let mut out = pamp::groups::commit(&mut tree, &mut me, fresh, state.roster_version, 0)?;
-        out.commit.mac_with(&keys.room_mac)?;
-        state.deposit(
-            &log_box(&keys, &home),
-            encode(&log_item(&out.commit, &out.path_publics))?,
-        )?;
-        // Which commit won this epoch's log?
+        let roster_version = if item.added.is_empty() && item.removed.is_empty() {
+            state.roster_version
+        } else {
+            state.roster_version + 1
+        };
+        let mut out = pamp::groups::commit(&mut tree, &mut me, fresh, roster_version, 0)?;
+        out.commit.ds_takeover = takeover;
+        // The groups draft's authentication profiles: a composite
+        // signature in signed rooms, the epoch MAC in MAC-only rooms.
+        if state.profile == SIGNED {
+            out.commit.sign(&self.identity.device_sig_secret()?)?;
+        } else {
+            out.commit.mac_with(&keys.room_mac)?;
+        }
+        item.commit = out.commit;
+        item.publics = out.path_publics;
+        if state.profile == SIGNED {
+            item.sig = Some(pamp::crypto::device_sign(
+                &self.identity.device_sig_secret()?,
+                &item.signed_input()?,
+            ));
+        }
+        state.deposit(&log_box(&keys, &home), item.encode(&keys.room_mac)?)?;
         let winner = next_commit(&state)?;
         let mine = winner
             .as_ref()
-            .is_some_and(|(c, _)| c.root_binding == out.commit.root_binding);
-        if mine {
-            let next = RoomState {
-                prev: Some((state.tree.clone(), state.me.clone())),
-                tree,
-                me,
-                ..state
-            };
-            next.ensure_mailboxes()?;
-            self.put_room_state(&next)?;
-            Ok(next.me.epoch)
-        } else {
-            // Another commit was first: advance through it.
+            .is_some_and(|w| w.commit.root_binding == item.commit.root_binding);
+        if !mine {
             self.room_receive(room_id)?;
-            self.room_epoch(room_id)
+            return Ok(None);
         }
+        let next = RoomState {
+            prev: Some((state.tree.clone(), state.me.clone())),
+            tree,
+            me,
+            members,
+            signers,
+            roster_version,
+            ..state
+        };
+        next.ensure_mailboxes()?;
+        self.put_room_state(&next)?;
+        Ok(Some((item, before)))
     }
 }
 
 /// Fetches, opens and acknowledges this member's mailbox of `state`'s
 /// epoch. Envelopes that do not authenticate are acknowledged and
-/// dropped.
-fn read_mailbox(state: &RoomState) -> Result<Vec<RoomMessage>> {
+/// dropped. In bounded mode a sender-epoch-key item (type 18) is
+/// checked under the collective key and recorded, the first one per
+/// sender per epoch only (the Tamarin model's `once_sender_key`), and
+/// every other message must carry its sender's bounded tag.
+fn read_mailbox(state: &mut RoomState) -> Result<Vec<RoomMessage>> {
     let keys = state.keys()?;
+    let epoch = state.me.epoch;
     let b = leaf_box(&keys, &state.home_id(), state.me.leaf);
     let ds = state.ds();
     let resp = ds.fetch(
@@ -776,18 +1643,64 @@ fn read_mailbox(state: &RoomState) -> Result<Vec<RoomMessage>> {
     )?;
     let mut out = Vec::new();
     for f in resp.envelopes {
-        if let Some(m) = open_message(&keys, state.me.epoch, &f.envelope.body) {
-            out.push(m);
-        }
         ds.ack(&b.token, &b.read, f.seq)?;
+        let Some(o) = open_message(&keys, epoch, &f.envelope.body) else {
+            continue;
+        };
+        let collective_ok = ct_eq(&app_tag(&keys, epoch, &o.nonce, &o.ct), &o.tag);
+        if state.profile == SIGNED {
+            // The sender's leaf, by the account the plaintext names, and a
+            // signature under one of that leaf's device keys.
+            let signed = o.sig.as_ref().is_some_and(|sig| {
+                state
+                    .members
+                    .iter()
+                    .find(|(_, a)| **a == o.msg.sender)
+                    .and_then(|(l, _)| state.signers.get(l))
+                    .is_some_and(|pks| {
+                        signed_by_any(pks, &signed_input(epoch, &o.nonce, &o.ct), sig)
+                    })
+            });
+            if collective_ok && signed {
+                out.push(o.msg);
+            }
+            continue;
+        }
+        if state.auth_mode != BOUNDED {
+            if collective_ok {
+                out.push(o.msg);
+            }
+            continue;
+        }
+        if o.msg.content.content_type == pamp::content::content_type::SENDER_EPOCH_KEY {
+            if !collective_ok {
+                continue;
+            }
+            if let Ok(k) = pamp::SenderEpochKey::decode(&o.msg.content.payload) {
+                if k.epoch == epoch {
+                    state
+                        .peer_keys
+                        .entry((epoch, o.msg.sender.clone()))
+                        .or_insert(k.key);
+                }
+            }
+            continue;
+        }
+        let Some(key) = state.peer_keys.get(&(epoch, o.msg.sender.clone())) else {
+            continue;
+        };
+        if ct_eq(&bounded_tag(key, epoch, &o.nonce, &o.ct), &o.tag) {
+            out.push(o.msg);
+        }
     }
     Ok(out)
 }
 
 /// The commit that leaves `state`'s epoch: the lowest-sequence entry of
-/// the epoch's commit log that parses, names the next epoch and
-/// authenticates under the epoch MAC. Entries are not acknowledged.
-fn next_commit(state: &RoomState) -> Result<Option<(TreeCommit, PathPublics)>> {
+/// the epoch's commit log that parses, authenticates under the epoch
+/// MAC (the item tag and the commit's own) and names the next epoch.
+/// Entries are not acknowledged.
+fn next_commit(state: &RoomState) -> Result<Option<LogItem>> {
     let keys = state.keys()?;
     let b = log_box(&keys, &state.home_id());
     let resp = state.ds().fetch(
@@ -804,13 +1717,42 @@ fn next_commit(state: &RoomState) -> Result<Option<(TreeCommit, PathPublics)>> {
         let Ok(v) = decode(&f.envelope.body) else {
             continue;
         };
-        let Ok((commit, publics)) = log_item_from(&v) else {
+        let Ok(item) = LogItem::decode(&v, Some(&keys.room_mac)) else {
             continue;
         };
-        if commit.epoch != state.me.epoch + 1 || commit.verify_mac(&keys.room_mac).is_err() {
+        if item.commit.epoch != state.me.epoch + 1 {
             continue;
         }
-        return Ok(Some((commit, publics)));
+        // At the serving DS a commit names no takeover; at a candidate it
+        // must name exactly that candidate, the next one on the signed
+        // list (rooms draft, "Candidate list").
+        let expected = (state.ds_index > 0).then_some(state.ds_index);
+        if item.commit.ds_takeover.is_some() && item.commit.ds_takeover != expected {
+            continue;
+        }
+        let authentic = if state.profile == SIGNED {
+            let pks = state
+                .signers
+                .get(&item.commit.committer)
+                .cloned()
+                .unwrap_or_default();
+            let commit_ok = pks.iter().any(|pk| {
+                pamp::crypto::DeviceSigPublicKey::from_bytes(pk)
+                    .and_then(|k| item.commit.verify_signature(&k))
+                    .is_ok()
+            });
+            let item_ok = item
+                .signed_input()
+                .ok()
+                .zip(item.sig.as_ref())
+                .is_some_and(|(m, sig)| signed_by_any(&pks, &m, sig));
+            commit_ok && item_ok
+        } else {
+            item.commit.verify_mac(&keys.room_mac).is_ok()
+        };
+        if authentic {
+            return Ok(Some(item));
+        }
     }
     Ok(None)
 }
