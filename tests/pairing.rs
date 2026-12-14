@@ -115,6 +115,77 @@ async fn a_paired_device_joins_the_conversation() {
         got.sort();
         assert_eq!(got, vec!["from the laptop", "from the phone"]);
 
+        // What one device sent shows on the other: the phone's message
+        // reaches the laptop as a transcript over their own session.
+        // First the phone accepts the laptop's own-device session.
+        // (The phone already accepted it at its earlier intro read, so
+        // "from the phone" was copied to the laptop then.)
+        alice.receive_intro(&t).unwrap();
+        laptop.receive_own(&t).unwrap();
+        assert_eq!(
+            laptop.synced_sent.drain(..).collect::<Vec<_>>(),
+            vec![(bob_id, "from the phone".to_string())]
+        );
+        alice.send_text(&bob_id, "phone again", &t, &c1).unwrap();
+        assert_eq!(laptop.receive_own(&t).unwrap(), 1);
+        assert_eq!(
+            laptop.synced_sent.drain(..).collect::<Vec<_>>(),
+            vec![(bob_id, "phone again".to_string())]
+        );
+        laptop.send_text(&bob_id, "laptop again", &t, &c2).unwrap();
+        alice.receive_own(&t).unwrap();
+        assert_eq!(
+            alice.synced_sent.drain(..).collect::<Vec<_>>(),
+            vec![(bob_id, "laptop again".to_string())]
+        );
+        // Transcripts are not messages from Bob, and Bob gets no copy.
+        let mut got = bob.receive_from(&alice_id, &t, &bdev).unwrap();
+        got.sort();
+        assert_eq!(got, vec!["laptop again", "phone again"]);
+
+        // A room: each device is its own leaf. The phone creates it with
+        // Bob; the laptop (over its own-device session) and Bob join.
+        let room = alice.create_room_at(&[bob_id], &url, &t).unwrap();
+        laptop.receive_own(&t).unwrap();
+        assert_eq!(laptop.accept_room_welcomes().unwrap(), vec![room]);
+        bob.receive_from(&alice_id, &t, &bdev).unwrap();
+        assert_eq!(bob.accept_room_welcomes().unwrap(), vec![room]);
+        assert_eq!(
+            alice.room_members(&room).unwrap().len(),
+            3,
+            "phone, laptop, Bob"
+        );
+        // The laptop self-updates; the phone follows instead of being
+        // stranded on a shared leaf.
+        assert_eq!(laptop.room_self_update(&room).unwrap(), 2);
+        alice.room_receive(&room).unwrap();
+        bob.room_receive(&room).unwrap();
+        assert_eq!(alice.room_epoch(&room).unwrap(), 2);
+        bob.room_send(&room, "room hello").unwrap();
+        let texts = |m: Vec<stillpost_client::room::RoomMessage>| -> Vec<String> {
+            m.into_iter()
+                .map(|x| String::from_utf8(x.content.payload).unwrap())
+                .collect()
+        };
+        assert_eq!(
+            texts(alice.room_receive(&room).unwrap()),
+            vec!["room hello"]
+        );
+        assert_eq!(
+            texts(laptop.room_receive(&room).unwrap()),
+            vec!["room hello"]
+        );
+        // A message from the laptop reaches the phone too.
+        laptop.room_send(&room, "from the laptop's leaf").unwrap();
+        assert_eq!(
+            texts(alice.room_receive(&room).unwrap()),
+            vec!["from the laptop's leaf"]
+        );
+        assert_eq!(
+            texts(bob.room_receive(&room).unwrap()),
+            vec!["from the laptop's leaf"]
+        );
+
         // The laptop survives a reload.
         let reloaded = Client::open(laptop.config.clone()).unwrap();
         assert_eq!(reloaded.account_id().unwrap(), alice_id);

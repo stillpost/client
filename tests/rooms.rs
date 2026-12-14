@@ -182,7 +182,10 @@ async fn a_welcome_from_a_non_creator_is_refused() {
         let dev = carol.device_capability().unwrap();
         carol.receive_from(&bob_id, &t, &dev).unwrap();
         let err = carol.accept_room_welcomes().unwrap_err();
-        assert!(err.to_string().contains("admitted"), "{err}");
+        assert!(
+            err.to_string().contains("admitted") || err.to_string().contains("another device"),
+            "{err}"
+        );
         let _ = room;
     });
 }
@@ -212,7 +215,10 @@ async fn members_join_late_and_leave_by_commit() {
         alice.room_send(&room, "before carol").unwrap();
 
         // Carol joins: leaf 2, so the tree grows to width four.
-        assert_eq!(alice.room_add_member(&room, &carol_id, &t).unwrap(), 2);
+        assert_eq!(
+            alice.room_add_member(&room, &carol_id, &t).unwrap(),
+            vec![2]
+        );
         let dev = carol.device_capability().unwrap();
         carol.receive_from(&alice_id, &t, &dev).unwrap();
         assert_eq!(carol.accept_room_welcomes().unwrap(), vec![room]);

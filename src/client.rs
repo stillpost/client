@@ -543,6 +543,10 @@ pub struct Client {
     pub sync_secret: Option<String>,
     /// A pairing this device offered, its PSK hex.
     pub pending_pair: Option<String>,
+    /// Messages this account's other devices sent, as their transcripts
+    /// arrive: `(peer account, text)`. Not persisted; a caller drains it
+    /// to show them (the messages themselves are stored).
+    pub synced_sent: Vec<(AccountId, String)>,
     /// This device's recent fetches and acks, for the sync blob's ack
     /// log (relay draft, "Divergence receipts"), newest last.
     pub ack_log: Vec<pamp::AckLogEntry>,
@@ -655,6 +659,7 @@ impl Client {
             own_devices: Vec::new(),
             sync_secret: None,
             pending_pair: None,
+            synced_sent: Vec::new(),
             ack_log: Vec::new(),
             homes,
         };
@@ -697,6 +702,7 @@ impl Client {
             own_devices: state.own_devices,
             sync_secret: state.sync_secret,
             pending_pair: state.pending_pair,
+            synced_sent: Vec::new(),
             ack_log: state
                 .ack_log
                 .iter()
@@ -1915,6 +1921,7 @@ impl Client {
             (hex_encode(&record.encode()?), hex_encode(&code.to_bytes())),
         );
         self.save()?;
+        self.sync_sent(&record.account_id, 1, text.as_bytes(), 0, transport);
         Ok(ack)
     }
 
@@ -2441,7 +2448,103 @@ impl Client {
             parent_id,
         });
         self.save()?;
+        self.sync_sent(peer, content_type, payload, parent_id, transport);
         Ok(ack)
+    }
+
+    /// Sends a transcript of a message this device sent to `peer` to
+    /// every other device of this account (content type 22, over each
+    /// own-device session), so all of them show it. Best effort: a
+    /// device that misses one still has every message it received.
+    /// Control items (receipts, typing, announcements) are not copied.
+    fn sync_sent(
+        &mut self,
+        peer: &AccountId,
+        content_type: u64,
+        payload: &[u8],
+        parent_id: u64,
+        transport: &dyn Transport,
+    ) {
+        let Ok(me) = self.account_id() else { return };
+        if *peer == me || matches!(content_type, 12 | 13 | 14 | 20 | 21 | 22) {
+            return;
+        }
+        let item = pamp::cbor::Value::Map(vec![
+            (
+                pamp::cbor::Value::Uint(1),
+                pamp::cbor::Value::Bytes(peer.to_vec()),
+            ),
+            (
+                pamp::cbor::Value::Uint(2),
+                pamp::cbor::Value::Uint(content_type),
+            ),
+            (
+                pamp::cbor::Value::Uint(3),
+                pamp::cbor::Value::Bytes(payload.to_vec()),
+            ),
+            (
+                pamp::cbor::Value::Uint(4),
+                pamp::cbor::Value::Uint(parent_id),
+            ),
+        ]);
+        let Ok(bytes) = pamp::cbor::encode(&item) else {
+            return;
+        };
+        for d in self.peer_devices(&me) {
+            if let Ok(cap) = self.peer_device_capability(&d) {
+                let _ = self.send_with_device(&d, 22, &bytes, 0, transport, &cap);
+            }
+        }
+    }
+
+    /// Reads this account's other devices: the transcripts of what they
+    /// sent, stored as this account's outgoing messages and queued in
+    /// [`Self::synced_sent`]. Returns how many arrived.
+    pub fn receive_own(&mut self, transport: &dyn Transport) -> Result<usize> {
+        let me = self.account_id()?;
+        let dev = self.device_capability()?;
+        let before = self.synced_sent.len();
+        self.receive_from(&me, transport, &dev)?;
+        Ok(self.synced_sent.len() - before)
+    }
+
+    /// Stores a sent transcript from one of this account's own devices.
+    /// Transcripts from any other account are ignored.
+    fn take_transcript(&mut self, from: &PeerDevice, content: &pamp::Content) {
+        let Ok(me) = self.account_id() else { return };
+        if from.account != me {
+            return;
+        }
+        let Ok(v) = pamp::cbor::decode(&content.payload) else {
+            return;
+        };
+        let Ok(mut r) = pamp::cbor::MapReader::new(&v, "sent transcript") else {
+            return;
+        };
+        let (Ok(peer), Ok(ct), Ok(payload), Ok(parent)) = (
+            r.fixed::<48>(1),
+            r.uint(2),
+            r.bytes(3).map(<[u8]>::to_vec),
+            r.uint(4),
+        ) else {
+            return;
+        };
+        if r.finish().is_err() {
+            return;
+        }
+        self.messages.push(StoredMessage {
+            peer: hex_encode(&peer),
+            direction: "out".into(),
+            content_type: ct,
+            payload_hex: hex_encode(&payload),
+            at: now_secs(),
+            parent_id: parent,
+        });
+        if ct == 1 {
+            if let Ok(text) = String::from_utf8(payload) {
+                self.synced_sent.push((peer, text));
+            }
+        }
     }
 
     /// The device sessions this client has with an account.
@@ -2467,7 +2570,7 @@ impl Client {
         out
     }
 
-    fn send_with_device(
+    pub(crate) fn send_with_device(
         &mut self,
         peer: &PeerDevice,
         content_type: u64,
@@ -2760,6 +2863,12 @@ impl Client {
                         rotate = true;
                     }
                 }
+                if content.content_type == 22 {
+                    self.take_transcript(peer, &content);
+                    transport.ack(&token, capability, fetched.seq)?;
+                    self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
+                    continue;
+                }
                 self.messages.push(StoredMessage {
                     peer: hex_encode(&peer.account),
                     direction: "in".into(),
@@ -2837,6 +2946,17 @@ impl Client {
                                     if session.pending_rotation {
                                         rotate = true;
                                     }
+                                }
+                                if content.content_type == 22 {
+                                    self.take_transcript(peer, &content);
+                                    crate::transport::Transport::ack(
+                                        &tb,
+                                        &token,
+                                        capability,
+                                        fetched.seq,
+                                    )?;
+                                    self.log_ack(Some(id_b), &token, fetched.seq);
+                                    continue;
                                 }
                                 self.messages.push(StoredMessage {
                                     peer: hex_encode(&peer.account),

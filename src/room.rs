@@ -115,13 +115,43 @@ pub struct RoomState {
     /// Bounded mode: this member's sending key and the epoch it is for.
     pub own_key: Option<(u64, [u8; 32])>,
     /// Bounded mode: the first sending key each sender published, by
-    /// (epoch, sender account), for the current and previous epochs.
+    /// (epoch, sender leaf as 8 big-endian bytes), for the current and
+    /// previous epochs.
     pub peer_keys: BTreeMap<(u64, Vec<u8>), [u8; 32]>,
     /// `room_profile`: MAC-only (2) or signed (1), fixed at creation.
     pub profile: u64,
     /// Signed profile: each leaf's device signature keys, from the
     /// member's verified roster.
     pub signers: BTreeMap<u64, Vec<Vec<u8>>>,
+    /// Each leaf's device id (leaves are per device).
+    pub devices: BTreeMap<u64, [u8; 16]>,
+}
+
+fn devices_value(d: &BTreeMap<u64, [u8; 16]>) -> Value {
+    Value::Array(
+        d.iter()
+            .map(|(l, id)| Value::Array(vec![Value::Uint(*l), Value::Bytes(id.to_vec())]))
+            .collect(),
+    )
+}
+
+fn devices_from(v: &Value) -> Result<BTreeMap<u64, [u8; 16]>> {
+    let Value::Array(items) = v else {
+        return Err(err("room: devices are not an array"));
+    };
+    let mut out = BTreeMap::new();
+    for item in items {
+        match item {
+            Value::Array(p) => match p.as_slice() {
+                [Value::Uint(l), Value::Bytes(id)] if id.len() == 16 => {
+                    out.insert(*l, id.as_slice().try_into().expect("16 bytes"));
+                }
+                _ => return Err(err("room: a malformed device entry")),
+            },
+            _ => return Err(err("room: a malformed device entry")),
+        }
+    }
+    Ok(out)
 }
 
 fn candidates_value(c: &[(String, Vec<u8>)]) -> Value {
@@ -417,6 +447,8 @@ pub struct Added {
     pub public: Vec<u8>,
     /// Signed rooms: the member's device signature keys; empty otherwise.
     pub signers: Vec<Vec<u8>>,
+    /// The device this leaf is (leaves are per device, pinned for -01).
+    pub device: [u8; 16],
 }
 
 /// A commit-log item: `{1: tree-commit, 2: path publics, 3: [added
@@ -454,6 +486,7 @@ impl LogItem {
                                 Value::Array(
                                     a.signers.iter().map(|p| Value::Bytes(p.clone())).collect(),
                                 ),
+                                Value::Bytes(a.device.to_vec()),
                             ])
                         })
                         .collect(),
@@ -498,14 +531,19 @@ impl LogItem {
         for a in r.array(3)? {
             match a {
                 Value::Array(t) => match t.as_slice() {
-                    [Value::Uint(l), Value::Bytes(acc), Value::Bytes(pk), signers] => {
-                        added.push(Added {
-                            leaf: *l,
-                            account: acc.clone(),
-                            public: pk.clone(),
-                            signers: pk_list(signers)?,
-                        })
-                    }
+                    [
+                        Value::Uint(l),
+                        Value::Bytes(acc),
+                        Value::Bytes(pk),
+                        signers,
+                        Value::Bytes(dev),
+                    ] if dev.len() == 16 => added.push(Added {
+                        leaf: *l,
+                        account: acc.clone(),
+                        public: pk.clone(),
+                        signers: pk_list(signers)?,
+                        device: dev.as_slice().try_into().expect("16 bytes"),
+                    }),
                     _ => return Err(err("room: a malformed added member")),
                 },
                 _ => return Err(err("room: a malformed added member")),
@@ -547,6 +585,7 @@ impl LogItem {
         tree: &mut EpochTree,
         members: &mut BTreeMap<u64, Vec<u8>>,
         signers: &mut BTreeMap<u64, Vec<Vec<u8>>>,
+        devices: &mut BTreeMap<u64, [u8; 16]>,
     ) -> Result<()> {
         for a in &self.added {
             while a.leaf >= tree.width {
@@ -557,6 +596,7 @@ impl LogItem {
             }
             tree.set_leaf(a.leaf, a.public.clone())?;
             members.insert(a.leaf, a.account.clone());
+            devices.insert(a.leaf, a.device);
             if !a.signers.is_empty() {
                 signers.insert(a.leaf, a.signers.clone());
             }
@@ -566,6 +606,7 @@ impl LogItem {
                 return Err(err("room: a removal names an empty leaf"));
             }
             signers.remove(l);
+            devices.remove(l);
             tree.blank_leaf(*l);
         }
         Ok(())
@@ -632,6 +673,7 @@ impl RoomState {
         m.push((Value::Uint(13), Value::Uint(self.profile)));
         m.push((Value::Uint(15), candidates_value(&self.candidates)));
         m.push((Value::Uint(16), Value::Uint(self.ds_index)));
+        m.push((Value::Uint(17), devices_value(&self.devices)));
         if !self.signers.is_empty() {
             m.push((Value::Uint(14), signers_value(&self.signers)));
         }
@@ -707,6 +749,10 @@ impl RoomState {
             None => vec![(ds_url.clone(), ds_key.clone())],
         };
         let ds_index = r.opt_uint(16)?.unwrap_or(0);
+        let devices = match r.opt(17) {
+            Some(v) => devices_from(v)?,
+            None => BTreeMap::new(),
+        };
         let signers = match r.opt(14) {
             Some(v) => signers_from(v)?,
             None => BTreeMap::new(),
@@ -729,6 +775,7 @@ impl RoomState {
             peer_keys,
             profile,
             signers,
+            devices,
         })
     }
 
@@ -813,6 +860,9 @@ impl RoomState {
         let plain = encode(&Value::Map(vec![
             (Value::Uint(1), Value::Bytes(sender.to_vec())),
             (Value::Uint(2), content.to_value()),
+            // The sender's leaf: an account has a leaf per device, and
+            // bounded keys and signers are per leaf (pinned for -01).
+            (Value::Uint(3), Value::Uint(self.me.leaf)),
         ]))?;
         let mut nonce = [0u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -846,9 +896,41 @@ impl RoomState {
     }
 }
 
+/// The welcome for `leaf` (content type 21): the room as it stands
+/// after the commit that admits the leaf, the tree before that commit,
+/// and the commit itself.
+fn welcome_value(
+    after: &RoomState,
+    leaf: u64,
+    secret: &[u8; 64],
+    before: &EpochTree,
+    item: &LogItem,
+    epoch_before: u64,
+) -> Result<Vec<u8>> {
+    Ok(encode(&Value::Map(vec![
+        (Value::Uint(1), Value::Bytes(after.room_id.to_vec())),
+        (Value::Uint(2), Value::Uint(leaf)),
+        (Value::Uint(3), Value::Bytes(secret.to_vec())),
+        (Value::Uint(4), tree_value(before)),
+        (Value::Uint(5), decode(&item.encode(&[0u8; 32])?)?),
+        (Value::Uint(6), members_value(&after.members)),
+        (Value::Uint(7), Value::Text(after.ds_url.clone())),
+        (Value::Uint(8), Value::Bytes(after.ds_key.clone())),
+        (Value::Uint(9), Value::Uint(after.roster_version)),
+        (Value::Uint(10), Value::Uint(epoch_before)),
+        (Value::Uint(11), Value::Uint(after.auth_mode)),
+        (Value::Uint(12), Value::Uint(after.profile)),
+        (Value::Uint(13), signers_value(&after.signers)),
+        (Value::Uint(14), candidates_value(&after.candidates)),
+        (Value::Uint(15), Value::Uint(after.ds_index)),
+        (Value::Uint(16), devices_value(&after.devices)),
+    ]))?)
+}
+
 /// A decrypted room message, its tag not yet checked.
 struct Opened {
     msg: RoomMessage,
+    leaf: Option<u64>,
     nonce: [u8; 12],
     ct: Vec<u8>,
     tag: [u8; 32],
@@ -884,9 +966,11 @@ fn open_message(keys: &EpochKeys, epoch: u64, body: &[u8]) -> Option<Opened> {
     let mut pr = MapReader::new(&pv, "room plaintext").ok()?;
     let sender = pr.bytes(1).ok()?.to_vec();
     let content = pamp::Content::from_value(pr.req(2).ok()?).ok()?;
+    let leaf = pr.opt_uint(3).ok()?;
     pr.finish().ok()?;
     Some(Opened {
         msg: RoomMessage { sender, content },
+        leaf,
         nonce,
         ct,
         tag,
@@ -1080,16 +1164,40 @@ impl Client {
         auth_mode: u64,
     ) -> Result<[u8; 32]> {
         let (ds_url, ds_key) = candidates[0].clone();
+        // One leaf per device: this device first, then this account's
+        // other devices, then every device of each member (per-device
+        // leaves, pinned for -01; a device self-updates without
+        // stranding its siblings).
+        let me_acct = self.account_id()?;
+        let mut leaves: Vec<(pamp::AccountId, Option<crate::client::PeerDevice>)> =
+            vec![(me_acct, None)];
+        for d in self.peer_devices(&me_acct) {
+            leaves.push((me_acct, Some(d)));
+        }
+        for m in members {
+            let ds = self.peer_devices(m);
+            if ds.is_empty() {
+                return Err(Error::NotFound("room: no session with a member".into()));
+            }
+            for d in ds {
+                leaves.push((*m, Some(d)));
+            }
+        }
+        let my_device = self.identity.device_bytes()?;
         let mut signers = BTreeMap::new();
-        if profile == SIGNED {
-            signers.insert(0, self.signers_of(&self.account_id()?)?);
-            for (i, m) in members.iter().enumerate() {
-                signers.insert(i as u64 + 1, self.signers_of(m)?);
+        let mut roster = BTreeMap::new();
+        let mut devices = BTreeMap::new();
+        for (l, (acct, d)) in leaves.iter().enumerate() {
+            let l = l as u64;
+            roster.insert(l, acct.to_vec());
+            devices.insert(l, d.map(|d| d.device).unwrap_or(my_device));
+            if profile == SIGNED {
+                signers.insert(l, self.signers_of(acct)?);
             }
         }
         let mut room_id = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut room_id);
-        let n = members.len() as u64 + 1;
+        let n = leaves.len() as u64;
         let mut tree = EpochTree::new(room_id, n);
         let mut leaf_secrets = Vec::new();
         for leaf in 0..n {
@@ -1105,11 +1213,6 @@ impl Client {
         rand::rngs::OsRng.fill_bytes(&mut fresh);
         let roster_version = 1;
         let out = pamp::groups::commit(&mut tree, &mut me, fresh, roster_version, 0)?;
-        let mut roster = BTreeMap::new();
-        roster.insert(0, self.account_id()?.to_vec());
-        for (i, m) in members.iter().enumerate() {
-            roster.insert(i as u64 + 1, m.to_vec());
-        }
         let state = RoomState {
             room_id,
             tree,
@@ -1127,45 +1230,24 @@ impl Client {
             peer_keys: BTreeMap::new(),
             profile,
             signers: signers.clone(),
+            devices: devices.clone(),
         };
         state.ensure_mailboxes()?;
         self.put_room_state(&state)?;
-        for (i, peer) in members.iter().enumerate() {
-            let leaf = i as u64 + 1;
-            let welcome = encode(&Value::Map(vec![
-                (Value::Uint(1), Value::Bytes(room_id.to_vec())),
-                (Value::Uint(2), Value::Uint(leaf)),
-                (
-                    Value::Uint(3),
-                    Value::Bytes(leaf_secrets[leaf as usize].to_vec()),
-                ),
-                (Value::Uint(4), tree_value(&before)),
-                (
-                    Value::Uint(5),
-                    decode(
-                        &LogItem {
-                            commit: out.commit.clone(),
-                            publics: out.path_publics.clone(),
-                            added: Vec::new(),
-                            removed: Vec::new(),
-                            sig: None,
-                        }
-                        .encode(&[0u8; 32])?,
-                    )?,
-                ),
-                (Value::Uint(6), members_value(&roster)),
-                (Value::Uint(7), Value::Text(state.ds_url.clone())),
-                (Value::Uint(8), Value::Bytes(ds_key.clone())),
-                (Value::Uint(9), Value::Uint(roster_version)),
-                (Value::Uint(11), Value::Uint(auth_mode)),
-                (Value::Uint(12), Value::Uint(profile)),
-                (Value::Uint(13), signers_value(&signers)),
-                (Value::Uint(14), candidates_value(&candidates)),
-                (Value::Uint(15), Value::Uint(0)),
-            ]))?;
-            let cap = self.peer_deposit_capability(peer)?;
-            self.send_content(peer, CT_ROOM_WELCOME, &welcome, transport, &cap)?;
+        let item = LogItem {
+            commit: out.commit.clone(),
+            publics: out.path_publics.clone(),
+            added: Vec::new(),
+            removed: Vec::new(),
+            sig: None,
+        };
+        for (l, (_, d)) in leaves.iter().enumerate().skip(1) {
+            let d = d.expect("every leaf but this device's names a device");
+            let welcome = welcome_value(&state, l as u64, &leaf_secrets[l], &before, &item, 0)?;
+            let cap = self.peer_device_capability(&d)?;
+            self.send_with_device(&d, CT_ROOM_WELCOME, &welcome, 0, transport, &cap)?;
         }
+        let _ = (roster, signers, devices);
         Ok(room_id)
     }
 
@@ -1210,7 +1292,17 @@ impl Client {
                 None => vec![(ds_url.clone(), ds_key.clone())],
             };
             let ds_index = r.opt_uint(15)?.unwrap_or(0);
+            let devices = match r.opt(16) {
+                Some(v) => devices_from(v)?,
+                None => BTreeMap::new(),
+            };
             r.finish()?;
+            // The leaf is this device's, not only this account's.
+            if !devices.is_empty() && devices.get(&leaf) != Some(&self.identity.device_bytes()?) {
+                return Err(Error::Crypto(
+                    "room welcome: the leaf it gives is another device's".into(),
+                ));
+            }
             if candidates.get(ds_index as usize) != Some(&(ds_url.clone(), ds_key.clone())) {
                 return Err(Error::Crypto(
                     "room welcome: the DS is not the candidate it claims to be".into(),
@@ -1256,6 +1348,7 @@ impl Client {
                 peer_keys: BTreeMap::new(),
                 profile,
                 signers,
+                devices,
             };
             state.ensure_mailboxes()?;
             self.put_room_state(&state)?;
@@ -1385,7 +1478,8 @@ impl Client {
             let mut tree = state.tree.clone();
             let mut members = state.members.clone();
             let mut signers = state.signers.clone();
-            item.apply(&mut tree, &mut members, &mut signers)?;
+            let mut devices = state.devices.clone();
+            item.apply(&mut tree, &mut members, &mut signers, &mut devices)?;
             let mut me = state.me.clone();
             pamp::groups::process_commit(&mut tree, &mut me, &item.commit, &item.publics)?;
             state.prev = Some((state.tree.clone(), state.me.clone()));
@@ -1393,6 +1487,7 @@ impl Client {
             state.me = me;
             state.members = members;
             state.signers = signers;
+            state.devices = devices;
             state.roster_version = item.commit.roster_version;
             let floor = state.me.epoch.saturating_sub(1);
             state.peer_keys.retain(|(e, _), _| *e >= floor);
@@ -1422,7 +1517,7 @@ impl Client {
         room_id: &[u8; 32],
         peer: &pamp::AccountId,
         transport: &dyn Transport,
-    ) -> Result<u64> {
+    ) -> Result<Vec<u64>> {
         self.room_receive(room_id)?;
         let state = self.room_state(room_id)?;
         if state
@@ -1432,46 +1527,47 @@ impl Client {
         {
             return Err(err("room: that account is already a member"));
         }
-        let leaf = (0..)
-            .find(|l| !state.members.contains_key(l))
-            .expect("a free leaf");
-        let mut secret = [0u8; 64];
-        rand::rngs::OsRng.fill_bytes(&mut secret);
-        let (_, pk) = pamp::groups::derive_keypair(&secret)?;
-        let added = Added {
-            leaf,
-            account: peer.to_vec(),
-            public: pk.to_bytes(),
-            signers: if state.profile == SIGNED {
-                self.signers_of(peer)?
-            } else {
-                Vec::new()
-            },
+        // A leaf for each of the account's devices this device has a
+        // session with.
+        let devices = self.peer_devices(peer);
+        if devices.is_empty() {
+            return Err(Error::NotFound("room: no session with that account".into()));
+        }
+        let signers = if state.profile == SIGNED {
+            self.signers_of(peer)?
+        } else {
+            Vec::new()
         };
-        let Some((item, before)) = self.room_commit(room_id, vec![added], Vec::new())? else {
+        let mut free = (0..).filter(|l| !state.members.contains_key(l));
+        let mut added = Vec::new();
+        let mut secrets = Vec::new();
+        for d in &devices {
+            let leaf = free.next().expect("a free leaf");
+            let mut secret = [0u8; 64];
+            rand::rngs::OsRng.fill_bytes(&mut secret);
+            let (_, pk) = pamp::groups::derive_keypair(&secret)?;
+            added.push(Added {
+                leaf,
+                account: peer.to_vec(),
+                public: pk.to_bytes(),
+                signers: signers.clone(),
+                device: d.device,
+            });
+            secrets.push((leaf, secret, *d));
+        }
+        let Some((item, before)) = self.room_commit(room_id, added, Vec::new())? else {
             return Err(err("room: another commit won this epoch; add again"));
         };
         let after = self.room_state(room_id)?;
-        let welcome = encode(&Value::Map(vec![
-            (Value::Uint(1), Value::Bytes(room_id.to_vec())),
-            (Value::Uint(2), Value::Uint(leaf)),
-            (Value::Uint(3), Value::Bytes(secret.to_vec())),
-            (Value::Uint(4), tree_value(&before)),
-            (Value::Uint(5), decode(&item.encode(&[0u8; 32])?)?),
-            (Value::Uint(6), members_value(&after.members)),
-            (Value::Uint(7), Value::Text(after.ds_url.clone())),
-            (Value::Uint(8), Value::Bytes(after.ds_key.clone())),
-            (Value::Uint(9), Value::Uint(after.roster_version)),
-            (Value::Uint(10), Value::Uint(item.commit.epoch - 1)),
-            (Value::Uint(11), Value::Uint(after.auth_mode)),
-            (Value::Uint(12), Value::Uint(after.profile)),
-            (Value::Uint(13), signers_value(&after.signers)),
-            (Value::Uint(14), candidates_value(&after.candidates)),
-            (Value::Uint(15), Value::Uint(after.ds_index)),
-        ]))?;
-        let cap = self.peer_deposit_capability(peer)?;
-        self.send_content(peer, CT_ROOM_WELCOME, &welcome, transport, &cap)?;
-        Ok(leaf)
+        let mut leaves = Vec::new();
+        for (leaf, secret, d) in secrets {
+            let welcome =
+                welcome_value(&after, leaf, &secret, &before, &item, item.commit.epoch - 1)?;
+            let cap = self.peer_device_capability(&d)?;
+            self.send_with_device(&d, CT_ROOM_WELCOME, &welcome, 0, transport, &cap)?;
+            leaves.push(leaf);
+        }
+        Ok(leaves)
     }
 
     /// Removes a member by account id: its leaf and path are blanked and
@@ -1481,18 +1577,22 @@ impl Client {
     pub fn room_remove_member(&mut self, room_id: &[u8; 32], account: &[u8]) -> Result<()> {
         self.room_receive(room_id)?;
         let state = self.room_state(room_id)?;
-        let leaf = state
+        // Every leaf of the account: all of its devices go.
+        let leaves: Vec<u64> = state
             .members
             .iter()
-            .find(|(_, a)| a.as_slice() == account)
+            .filter(|(_, a)| a.as_slice() == account)
             .map(|(l, _)| *l)
-            .ok_or_else(|| Error::NotFound("room: that account is not a member".into()))?;
-        if leaf == state.me.leaf {
+            .collect();
+        if leaves.is_empty() {
+            return Err(Error::NotFound("room: that account is not a member".into()));
+        }
+        if leaves.contains(&state.me.leaf) {
             return Err(err(
                 "room: a member does not remove itself by commit; it leaves",
             ));
         }
-        match self.room_commit(room_id, Vec::new(), vec![leaf])? {
+        match self.room_commit(room_id, Vec::new(), leaves)? {
             Some(_) => Ok(()),
             None => Err(err("room: another commit won this epoch; remove again")),
         }
@@ -1554,6 +1654,7 @@ impl Client {
         let mut tree = state.tree.clone();
         let mut members = state.members.clone();
         let mut signers = state.signers.clone();
+        let mut devices = state.devices.clone();
         let mut item = LogItem {
             commit: TreeCommit {
                 epoch: 0,
@@ -1570,7 +1671,7 @@ impl Client {
             removed,
             sig: None,
         };
-        item.apply(&mut tree, &mut members, &mut signers)?;
+        item.apply(&mut tree, &mut members, &mut signers, &mut devices)?;
         let before = tree.clone();
         let mut me = state.me.clone();
         let mut fresh = [0u8; 64];
@@ -1612,6 +1713,7 @@ impl Client {
             me,
             members,
             signers,
+            devices,
             roster_version,
             ..state
         };
@@ -1647,18 +1749,28 @@ fn read_mailbox(state: &mut RoomState) -> Result<Vec<RoomMessage>> {
             continue;
         };
         let collective_ok = ct_eq(&app_tag(&keys, epoch, &o.nonce, &o.ct), &o.tag);
+        // The sender's leaf, which must belong to the account the
+        // plaintext names; without field 3, the account's first leaf.
+        let sender_leaf = match o.leaf {
+            Some(l) if state.members.get(&l) == Some(&o.msg.sender) => Some(l),
+            Some(_) => continue,
+            None => state
+                .members
+                .iter()
+                .find(|(_, a)| **a == o.msg.sender)
+                .map(|(l, _)| *l),
+        };
+        let Some(sender_leaf) = sender_leaf else {
+            continue;
+        };
+        let leaf_key = sender_leaf.to_be_bytes().to_vec();
         if state.profile == SIGNED {
             // The sender's leaf, by the account the plaintext names, and a
             // signature under one of that leaf's device keys.
             let signed = o.sig.as_ref().is_some_and(|sig| {
-                state
-                    .members
-                    .iter()
-                    .find(|(_, a)| **a == o.msg.sender)
-                    .and_then(|(l, _)| state.signers.get(l))
-                    .is_some_and(|pks| {
-                        signed_by_any(pks, &signed_input(epoch, &o.nonce, &o.ct), sig)
-                    })
+                state.signers.get(&sender_leaf).is_some_and(|pks| {
+                    signed_by_any(pks, &signed_input(epoch, &o.nonce, &o.ct), sig)
+                })
             });
             if collective_ok && signed {
                 out.push(o.msg);
@@ -1679,13 +1791,13 @@ fn read_mailbox(state: &mut RoomState) -> Result<Vec<RoomMessage>> {
                 if k.epoch == epoch {
                     state
                         .peer_keys
-                        .entry((epoch, o.msg.sender.clone()))
+                        .entry((epoch, leaf_key.clone()))
                         .or_insert(k.key);
                 }
             }
             continue;
         }
-        let Some(key) = state.peer_keys.get(&(epoch, o.msg.sender.clone())) else {
+        let Some(key) = state.peer_keys.get(&(epoch, leaf_key)) else {
             continue;
         };
         if ct_eq(&bounded_tag(key, epoch, &o.nonce, &o.ct), &o.tag) {

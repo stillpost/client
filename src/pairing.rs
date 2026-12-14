@@ -434,6 +434,14 @@ impl PendingJoin {
             self.device_cap,
             sync_secret,
         )?;
+        // This account's other devices get a session with this one, by
+        // the same first contact a contact uses (own record, own code),
+        // so sent transcripts can flow between them.
+        if let Some(home) = client.primary_home().map(str::to_string) {
+            let ht = HttpTransport::new(home);
+            let own_code = client.contact_code()?;
+            client.open_device_sessions(&record, &own_code, None, &ht)?;
+        }
         // Every contact's devices get a session with this device.
         for (rec, code) in packs {
             let rec = pamp::LocatorRecord::decode(&rec)?;
