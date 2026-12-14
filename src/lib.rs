@@ -12,6 +12,7 @@ pub mod call;
 pub mod client;
 pub mod ffi;
 pub mod qr;
+pub mod room;
 pub mod sframe;
 pub mod transport;
 

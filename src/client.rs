@@ -409,6 +409,10 @@ struct State {
     /// refusal (relay draft, "Canary and seizure disclosure").
     #[serde(default)]
     canaries: BTreeMap<String, u64>,
+    /// Room states by room id hex, each the hex of its CBOR (room
+    /// module).
+    #[serde(default)]
+    room_states: BTreeMap<String, String>,
 }
 
 /// A locator record found through the transparency log, verified, and
@@ -445,6 +449,8 @@ pub struct Client {
     pub kt_heads: BTreeMap<String, (u64, String)>,
     /// The newest canary bucket seen at each home, by home key hex.
     pub canaries: BTreeMap<String, u64>,
+    /// Room states by room id hex (room module).
+    pub room_states: BTreeMap<String, String>,
 }
 
 /// An onion hop as a sender holds it: its address and its channel key,
@@ -535,6 +541,7 @@ impl Client {
             second_home_key: None,
             kt_heads: BTreeMap::new(),
             canaries: BTreeMap::new(),
+            room_states: BTreeMap::new(),
         };
         client.save()?;
         Ok(client)
@@ -569,6 +576,7 @@ impl Client {
             second_home_key: state.second_home_key,
             kt_heads: state.kt_heads,
             canaries: state.canaries,
+            room_states: state.room_states,
         };
         if !client.identity.has_keys() {
             return Err(Error::Crypto(
@@ -606,6 +614,7 @@ impl Client {
             second_home_key: self.second_home_key.clone(),
             kt_heads: self.kt_heads.clone(),
             canaries: self.canaries.clone(),
+            room_states: self.room_states.clone(),
         }
     }
 
