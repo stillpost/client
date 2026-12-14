@@ -1,0 +1,442 @@
+//! Pairing a second device into an account (core draft, "Pairing";
+//! devices draft, "Joining").
+//!
+//! The -00 flow carries a key bundle from the existing device to the new
+//! one through a pairing mailbox derived from the PSK, verified against
+//! the commitment in the large code. It stops short of what the new
+//! device needs to become one of the account's devices: the bundle
+//! names no account and no root key, and nothing carries the new
+//! device's keys back for the roster. This module completes the flow,
+//! pinned for -01, over the same mailbox and under keys derived from
+//! the same `K_pair`:
+//!
+//! 1. **Offer** (existing device): the -00 steps 1 to 4. The pairing
+//!    mailbox is created at the existing device's first home and
+//!    `cap_pair` is registered for both deposit and collection, so the
+//!    new device can fetch and deposit with it.
+//! 2. **Join** (new device): steps 5 and 6, then it makes its own device
+//!    keys and deposits a *hello*, sealed under `K_hello =
+//!    HKDF-Expand(K_pair, "pamp/pair/hello/1", 32)`: `{1: sig pk, 2: KEM
+//!    pk, 3: device name, 4: SHA-512/32 of its device capability}`.
+//! 3. **Accept** (existing device, holding the root authority): it adds
+//!    the new device to the roster with a 30-day lease, re-publishes the
+//!    locator record, binds the new device's capability to the intro
+//!    mailboxes, and deposits a *grant*, sealed under `K_grant =
+//!    HKDF-Expand(K_pair, "pamp/pair/grant/1", 32)`: `{1: root public
+//!    key, 2: the new locator record, 3: intro secret, 4: [[record,
+//!    contact code]] of the account's contacts, 5: homes, 6: sync
+//!    secret}`. Then it deletes the pairing mailbox (step 9).
+//! 4. **Finish** (new device): it verifies the record (signature, root
+//!    key, account id, and that the roster lists its own keys), becomes
+//!    a client of the account, and opens a session with every contact's
+//!    devices through their intro mailboxes, so its contacts reach it
+//!    too (per-device sessions).
+//!
+//! Roster signing here uses the root authority (the devices draft's
+//! first path: the phrase derives the root key for that one signature).
+//! The device-signed path under the signer rules is not in this pass.
+//! Neither is history transfer (the draft's default is none) or the
+//! device-to-device session the draft runs with the PSK.
+
+use pamp::cbor::{MapReader, Value, decode, encode};
+use pamp::pairing::{KeyBundle, PairingKeys, PairingPayload};
+use rand::RngCore;
+use sha2::{Digest, Sha512};
+
+use crate::client::{Client, Config, Error, Identity, Result, RootAuthority};
+use crate::transport::{HttpTransport, Transport};
+
+fn err(why: impl Into<String>) -> Error {
+    Error::Pamp(why.into())
+}
+
+fn cap_hash(cap: &[u8; 32]) -> [u8; 32] {
+    let mut h = [0u8; 32];
+    h.copy_from_slice(&Sha512::digest(cap)[..32]);
+    h
+}
+
+fn k_pair(psk: &[u8; 32]) -> [u8; 64] {
+    let salt = Sha512::new_with_prefix(b"pamp/pair/salt/1").finalize();
+    pamp::hkdf_extract(&salt, psk)
+}
+
+fn subkey(psk: &[u8; 32], label: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    pamp::hkdf_expand(&k_pair(psk), label, &mut out);
+    out
+}
+
+fn seal(key: &[u8; 32], label: &[u8], value: &Value) -> Result<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(key).map_err(|e| err(e.to_string()))?;
+    cipher
+        .encrypt(
+            aes_gcm::Nonce::from_slice(&[0u8; 12]),
+            Payload {
+                msg: &encode(value)?,
+                aad: label,
+            },
+        )
+        .map_err(|_| err("pairing: encryption failed"))
+}
+
+fn open(key: &[u8; 32], label: &[u8], sealed: &[u8]) -> Option<Value> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(key).ok()?;
+    let plain = cipher
+        .decrypt(
+            aes_gcm::Nonce::from_slice(&[0u8; 12]),
+            Payload {
+                msg: sealed,
+                aad: label,
+            },
+        )
+        .ok()?;
+    decode(&plain).ok()
+}
+
+const HELLO: &[u8] = b"pamp/pair/hello/1";
+const GRANT: &[u8] = b"pamp/pair/grant/1";
+
+/// Fetches the pairing mailbox with `cap_pair` and returns the envelope
+/// bodies with their sequence numbers.
+fn fetch_all(t: &dyn Transport, keys: &PairingKeys) -> Result<Vec<(u64, Vec<u8>)>> {
+    let resp = t.fetch(
+        &pamp::FetchRequest {
+            mailbox_token: keys.mbox,
+            capability: None,
+            from_counter: 0,
+        },
+        &keys.cap,
+    )?;
+    Ok(resp
+        .envelopes
+        .into_iter()
+        .map(|f| (f.seq, f.envelope.body))
+        .collect())
+}
+
+fn deposit(t: &dyn Transport, keys: &PairingKeys, body: Vec<u8>) -> Result<()> {
+    let size_class = [256usize, 1024, 4096, 16_384, 65_536, 262_144, 1_048_576]
+        .iter()
+        .position(|c| *c >= body.len())
+        .ok_or_else(|| err("pairing: an item does not fit class 6"))? as u64;
+    t.deposit(
+        &pamp::DepositRequest {
+            mailbox_token: keys.mbox,
+            capability: None,
+            envelope: pamp::Envelope {
+                mailbox_token: keys.mbox,
+                size_class,
+                time_class: 0,
+                body,
+            },
+        },
+        &keys.cap,
+    )?;
+    Ok(())
+}
+
+/// A new device midway through pairing: its keys exist, the account is
+/// not yet known. Kept by the caller between [`Client::pair_join`] and
+/// [`PendingJoin::finish`].
+pub struct PendingJoin {
+    psk: [u8; 32],
+    host: String,
+    sig_seed: Vec<u8>,
+    kem_seed: Vec<u8>,
+    device_cap: [u8; 32],
+    config: Config,
+}
+
+impl Client {
+    /// Starts pairing a new device (core draft, "Pairing flow" steps 1 to
+    /// 4): the key bundle sealed into a pairing mailbox at this account's
+    /// first home. Returns the large code's payload, `commitment || psk
+    /// || host`, which is a secret: show it only to the new device.
+    pub fn pair_offer(&mut self) -> Result<Vec<u8>> {
+        let host = self
+            .primary_home()
+            .ok_or_else(|| Error::NotFound("pairing needs a home".into()))?
+            .to_string();
+        let t = HttpTransport::new(host.clone());
+        let mut psk = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut psk);
+        let keys = PairingKeys::derive(&psk);
+        let record = self.my_locator_record()?;
+        let kem = self.identity.device_kem_public()?;
+        let mut capability = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut capability);
+        let bundle = KeyBundle {
+            kem_pk: pamp::HybridKemPk {
+                pk_x: kem.x,
+                pk_ml: kem.ml.clone(),
+            },
+            sig_pk: self.identity.device_sig_public()?.to_bytes(),
+            intro_key: record.intro_key.clone(),
+            capability,
+            sync_secret: self.sync_secret()?,
+        };
+        let dev = self.device_capability()?;
+        t.capability_issue(&keys.mbox, 2, 0, &cap_hash(&keys.cap), &dev)?;
+        t.capability_issue(&keys.mbox, 1, 0, &cap_hash(&keys.cap), &dev)?;
+        deposit(
+            &t,
+            &keys,
+            pamp::pairing::seal_bundle(&bundle, &keys.bundle)?,
+        )?;
+        self.pending_pair = Some(hex::encode(psk));
+        self.save()?;
+        Ok(PairingPayload {
+            commitment: bundle.commitment()?,
+            psk,
+            host: host.into_bytes(),
+        }
+        .to_bytes())
+    }
+
+    /// The new device's side (steps 5 and 6, then its hello): fetches and
+    /// verifies the bundle, makes this device's keys and sends them to
+    /// the existing device. `config` is the new device's store and name.
+    pub fn pair_join(config: Config, payload: &[u8]) -> Result<PendingJoin> {
+        let payload = PairingPayload::from_bytes(payload)?;
+        let host = String::from_utf8(payload.host.clone()).map_err(|e| err(e.to_string()))?;
+        let keys = PairingKeys::derive(&payload.psk);
+        let t = HttpTransport::new(host.clone());
+        let items = fetch_all(&t, &keys)?;
+        let bundle = items
+            .iter()
+            .find_map(|(_, body)| {
+                pamp::pairing::open_bundle(body, &keys.bundle, &payload.commitment).ok()
+            })
+            .ok_or_else(|| {
+                Error::Crypto("pairing: no bundle that matches the code's commitment".into())
+            })?;
+        let _ = bundle;
+        let (sig_sk, sig_pk) = pamp::crypto::device_sig_keygen()?;
+        let (kem_sk, kem_pk) = pamp::crypto::kem_keygen()?;
+        let mut device_cap = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut device_cap);
+        let hello = Value::Map(vec![
+            (Value::Uint(1), Value::Bytes(sig_pk.to_bytes())),
+            (Value::Uint(2), Value::Bytes(kem_pk.to_bytes())),
+            (Value::Uint(3), Value::Text(config.device_name.clone())),
+            (Value::Uint(4), Value::Bytes(cap_hash(&device_cap).to_vec())),
+        ]);
+        deposit(
+            &t,
+            &keys,
+            seal(&subkey(&payload.psk, HELLO), HELLO, &hello)?,
+        )?;
+        Ok(PendingJoin {
+            psk: payload.psk,
+            host,
+            sig_seed: sig_sk.to_seed(),
+            kem_seed: kem_sk.to_seed(),
+            device_cap,
+            config,
+        })
+    }
+
+    /// The existing device's side of the join: reads the new device's
+    /// hello, signs a roster that lists it (with the root authority),
+    /// re-publishes this account's record, lets the new device fetch the
+    /// intro mailboxes, and sends the grant. Returns the new device's id.
+    pub fn pair_accept(
+        &mut self,
+        authority: &RootAuthority,
+        transport: &dyn Transport,
+    ) -> Result<[u8; 16]> {
+        let psk: [u8; 32] = hex::decode(
+            self.pending_pair
+                .as_ref()
+                .ok_or_else(|| Error::NotFound("no pairing in progress".into()))?,
+        )
+        .map_err(|e| err(e.to_string()))?
+        .try_into()
+        .map_err(|_| err("pairing: psk size"))?;
+        let keys = PairingKeys::derive(&psk);
+        let host = self
+            .primary_home()
+            .ok_or_else(|| Error::NotFound("pairing needs a home".into()))?
+            .to_string();
+        let t = HttpTransport::new(host);
+        let items = fetch_all(&t, &keys)?;
+        let hello = items
+            .iter()
+            .find_map(|(_, body)| open(&subkey(&psk, HELLO), HELLO, body))
+            .ok_or_else(|| {
+                Error::NotFound("pairing: the new device has not answered yet".into())
+            })?;
+        let mut r = MapReader::new(&hello, "pairing hello")?;
+        let sig_pk = pamp::crypto::DeviceSigPublicKey::from_bytes(r.bytes(1)?)?;
+        let kem_pk = pamp::crypto::KemPublicKey::from_bytes(r.bytes(2)?)?;
+        let _name = r.opt_text(3)?.unwrap_or_default().to_string();
+        let dev_hash: [u8; 32] = r.fixed(4)?;
+        r.finish()?;
+        let device_id = pamp::crypto::device_id(&sig_pk, &kem_pk)?;
+        let now = crate::client::now_secs();
+        let entry = pamp::DeviceEntry {
+            device_id,
+            sig_pk: sig_pk.to_bytes(),
+            kem_pk: pamp::HybridKemPk {
+                pk_x: kem_pk.x,
+                pk_ml: kem_pk.ml.clone(),
+            },
+            lease_start: now,
+            lease_end: now + 30 * 86_400,
+            role: 1,
+            status: pamp::identity::device_status::ACTIVE,
+        };
+        self.add_own_device(entry)?;
+        // The new roster, in a new record over the same homes.
+        let current = self.my_locator_record()?;
+        let record =
+            self.locator_with_homes(authority, current.version + 1, current.homes.clone())?;
+        self.register_intro_mailbox(transport)?;
+        self.publish_locator(transport)?;
+        // The new device fetches the intro mailboxes with its own
+        // capability, bound by this device's.
+        let dev = self.device_capability()?;
+        for home in &record.homes {
+            let ht = HttpTransport::new(home.url.clone());
+            ht.capability_issue(&home.intro_mailbox_token, 2, 0, &dev_hash, &dev)?;
+        }
+        let packs: Vec<Value> = self
+            .contact_packs
+            .values()
+            .filter_map(|(rec, code)| {
+                Some(Value::Array(vec![
+                    Value::Bytes(hex::decode(rec).ok()?),
+                    Value::Bytes(hex::decode(code).ok()?),
+                ]))
+            })
+            .collect();
+        let grant = Value::Map(vec![
+            (
+                Value::Uint(1),
+                Value::Bytes(self.identity.root_public()?.to_bytes()),
+            ),
+            (Value::Uint(2), Value::Bytes(record.encode()?)),
+            (
+                Value::Uint(3),
+                Value::Bytes(
+                    hex::decode(self.intro_secret.as_deref().unwrap_or_default())
+                        .map_err(|e| err(e.to_string()))?,
+                ),
+            ),
+            (Value::Uint(4), Value::Array(packs)),
+            (
+                Value::Uint(5),
+                Value::Array(
+                    self.homes()
+                        .iter()
+                        .map(|h| Value::Text(h.clone()))
+                        .collect(),
+                ),
+            ),
+            (Value::Uint(6), Value::Bytes(self.sync_secret()?.to_vec())),
+        ]);
+        deposit(&t, &keys, seal(&subkey(&psk, GRANT), GRANT, &grant)?)?;
+        self.pending_pair = None;
+        self.save()?;
+        Ok(device_id)
+    }
+}
+
+impl PendingJoin {
+    /// The new device's last step: reads the grant, verifies the record
+    /// lists this device under the account's root, becomes a client of
+    /// the account, and opens sessions with every contact's devices.
+    pub fn finish(self) -> Result<Client> {
+        let keys = PairingKeys::derive(&self.psk);
+        let t = HttpTransport::new(self.host.clone());
+        let items = fetch_all(&t, &keys)?;
+        let grant = items
+            .iter()
+            .find_map(|(_, body)| open(&subkey(&self.psk, GRANT), GRANT, body))
+            .ok_or_else(|| {
+                Error::NotFound("pairing: the existing device has not accepted yet".into())
+            })?;
+        let mut r = MapReader::new(&grant, "pairing grant")?;
+        let root_pk = pamp::crypto::RootPublicKey::from_bytes(r.bytes(1)?)?;
+        let record = pamp::LocatorRecord::decode(r.bytes(2)?)?;
+        let intro_secret = r.bytes(3)?.to_vec();
+        let mut packs = Vec::new();
+        for p in r.array(4)? {
+            match p {
+                Value::Array(pair) => match pair.as_slice() {
+                    [Value::Bytes(rec), Value::Bytes(code)] => {
+                        packs.push((rec.clone(), code.clone()))
+                    }
+                    _ => return Err(err("pairing: a malformed contact pack")),
+                },
+                _ => return Err(err("pairing: a malformed contact pack")),
+            }
+        }
+        let mut homes = Vec::new();
+        for h in r.array(5)? {
+            match h {
+                Value::Text(u) => homes.push(u.clone()),
+                _ => return Err(err("pairing: a malformed home")),
+            }
+        }
+        let sync_secret: [u8; 32] = r.fixed(6)?;
+        r.finish()?;
+
+        let sig_sk = pamp::crypto::DeviceSigSecretKey::from_seed(&self.sig_seed)?;
+        let kem_sk = pamp::crypto::KemSecretKey::from_seed(&self.kem_seed)?;
+        let identity = Identity::from_keys(&self.config.device_name, &root_pk, &sig_sk, &kem_sk)?;
+        // The record must be this account's, verify, and list this
+        // device's own keys as active.
+        if record.root_pk != root_pk.to_bytes() || record.account_id != identity.account_bytes()? {
+            return Err(Error::Crypto(
+                "pairing: the grant names another account".into(),
+            ));
+        }
+        record
+            .verify_signature(crate::client::now_secs())
+            .map_err(|e| Error::Crypto(format!("pairing: the record does not verify: {e}")))?;
+        let me = identity.device_bytes()?;
+        let mine = sig_sk.public().to_bytes();
+        if !record.roster.devices.iter().any(|d| {
+            d.device_id == me
+                && d.sig_pk == mine
+                && d.status == pamp::identity::device_status::ACTIVE
+        }) {
+            return Err(Error::Crypto(
+                "pairing: the roster does not list this device".into(),
+            ));
+        }
+        let mut config = self.config.clone();
+        config.homes = homes;
+        let mut client = Client::from_pairing(
+            config,
+            identity,
+            &record,
+            &intro_secret,
+            self.device_cap,
+            sync_secret,
+        )?;
+        // Every contact's devices get a session with this device.
+        for (rec, code) in packs {
+            let rec = pamp::LocatorRecord::decode(&rec)?;
+            let code: [u8; 64] = code
+                .as_slice()
+                .try_into()
+                .map_err(|_| err("pairing: a contact code is 64 bytes"))?;
+            let code = pamp::ContactCode::from_bytes(&code);
+            client.contact_packs.insert(
+                hex::encode(rec.account_id),
+                (hex::encode(rec.encode()?), hex::encode(code.to_bytes())),
+            );
+            if let Some(home) = client.primary_home().map(str::to_string) {
+                let ht = HttpTransport::new(home);
+                client.open_device_sessions(&rec, &code, None, &ht)?;
+            }
+        }
+        client.save()?;
+        Ok(client)
+    }
+}

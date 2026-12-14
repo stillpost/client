@@ -11,6 +11,7 @@ pub mod attachment;
 pub mod call;
 pub mod client;
 pub mod ffi;
+pub mod pairing;
 pub mod qr;
 pub mod room;
 pub mod sframe;

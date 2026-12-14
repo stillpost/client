@@ -183,6 +183,29 @@ impl Identity {
         })
     }
 
+    /// An identity from keys made elsewhere (a device pairing into an
+    /// account it does not hold the root key of).
+    pub fn from_keys(
+        name: &str,
+        root_pk: &RootPublicKey,
+        sig_sk: &pamp::crypto::DeviceSigSecretKey,
+        kem_sk: &pamp::crypto::KemSecretKey,
+    ) -> Result<Self> {
+        use pamp::crypto as c;
+        let sig_pk = sig_sk.public();
+        let kem_pk = kem_sk.public();
+        Ok(Identity {
+            account_id: hex_encode(&c::account_id(root_pk)?),
+            device_id: hex_encode(&c::device_id(&sig_pk, &kem_pk)?),
+            name: name.to_string(),
+            root_pk: hex_encode(&root_pk.to_bytes()),
+            device_sig_seed: hex_encode(&sig_sk.to_seed()),
+            device_kem_seed: hex_encode(&kem_sk.to_seed()),
+            device_sig_pk: hex_encode(&sig_pk.to_bytes()),
+            device_kem_pk: hex_encode(&kem_pk.to_bytes()),
+        })
+    }
+
     fn has_keys(&self) -> bool {
         !self.device_sig_seed.is_empty()
             && !self.device_kem_seed.is_empty()
@@ -417,6 +440,16 @@ struct State {
     /// Active device signature keys by account hex, from verified rosters.
     #[serde(default)]
     peer_signers: BTreeMap<String, Vec<String>>,
+    /// This account's other devices' roster entries, each the hex of its
+    /// CBOR.
+    #[serde(default)]
+    own_devices: Vec<String>,
+    /// The account's 32-byte sync secret (devices draft, "Sync blob").
+    #[serde(default)]
+    sync_secret: Option<String>,
+    /// A pairing this device offered and has not completed: the PSK hex.
+    #[serde(default)]
+    pending_pair: Option<String>,
     /// The ack log, each entry the hex of its CBOR.
     #[serde(default)]
     ack_log: Vec<String>,
@@ -504,6 +537,12 @@ pub struct Client {
     /// The active device signature keys of each contact (hex), from its
     /// verified roster; signed rooms take members' signers from here.
     pub peer_signers: BTreeMap<String, Vec<String>>,
+    /// This account's other devices' roster entries (CBOR hex).
+    pub own_devices: Vec<String>,
+    /// The account's sync secret, hex.
+    pub sync_secret: Option<String>,
+    /// A pairing this device offered, its PSK hex.
+    pub pending_pair: Option<String>,
     /// This device's recent fetches and acks, for the sync blob's ack
     /// log (relay draft, "Divergence receipts"), newest last.
     pub ack_log: Vec<pamp::AckLogEntry>,
@@ -588,9 +627,14 @@ impl Client {
 
     /// Enrols this device under an existing root authority.
     pub fn join(config: Config, authority: &RootAuthority) -> Result<Self> {
+        let identity = Identity::enroll(&config.device_name, &authority.public())?;
+        Self::join_with_identity(config, identity)
+    }
+
+    fn join_with_identity(config: Config, identity: Identity) -> Result<Self> {
         let homes = config.homes.clone();
         let client = Client {
-            identity: Identity::enroll(&config.device_name, &authority.public())?,
+            identity,
             config,
             sessions: BTreeMap::new(),
             outbox: Vec::new(),
@@ -608,6 +652,9 @@ impl Client {
             room_states: BTreeMap::new(),
             contact_packs: BTreeMap::new(),
             peer_signers: BTreeMap::new(),
+            own_devices: Vec::new(),
+            sync_secret: None,
+            pending_pair: None,
             ack_log: Vec::new(),
             homes,
         };
@@ -647,6 +694,9 @@ impl Client {
             room_states: state.room_states,
             contact_packs: state.contact_packs,
             peer_signers: state.peer_signers,
+            own_devices: state.own_devices,
+            sync_secret: state.sync_secret,
+            pending_pair: state.pending_pair,
             ack_log: state
                 .ack_log
                 .iter()
@@ -695,6 +745,9 @@ impl Client {
             room_states: self.room_states.clone(),
             contact_packs: self.contact_packs.clone(),
             peer_signers: self.peer_signers.clone(),
+            own_devices: self.own_devices.clone(),
+            sync_secret: self.sync_secret.clone(),
+            pending_pair: self.pending_pair.clone(),
             ack_log: self
                 .ack_log
                 .iter()
@@ -2251,6 +2304,63 @@ impl Client {
         })
     }
 
+    /// The account's sync secret, made on first use and shared with
+    /// every device at pairing (devices draft, "Sync blob").
+    pub fn sync_secret(&mut self) -> Result<[u8; 32]> {
+        if let Some(h) = &self.sync_secret {
+            return hex_decode(h)?
+                .try_into()
+                .map_err(|_| Error::Crypto("sync secret size".into()));
+        }
+        let mut s = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut s);
+        self.sync_secret = Some(hex_encode(&s));
+        self.save()?;
+        Ok(s)
+    }
+
+    /// Adds another device of this account to the roster this client
+    /// signs (pairing).
+    pub fn add_own_device(&mut self, entry: pamp::DeviceEntry) -> Result<()> {
+        let hex = hex_encode(&pamp::cbor::encode(&entry.to_value())?);
+        if !self.own_devices.contains(&hex) {
+            self.own_devices.push(hex);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// A client for a device that paired into an account (pairing
+    /// module): its identity, the account's record and intro secret, its
+    /// device capability and the sync secret. Other devices' roster
+    /// entries come from the record.
+    pub(crate) fn from_pairing(
+        config: Config,
+        identity: Identity,
+        record: &pamp::LocatorRecord,
+        intro_secret: &[u8],
+        device_cap: [u8; 32],
+        sync_secret: [u8; 32],
+    ) -> Result<Self> {
+        let homes = config.homes.clone();
+        let me = identity.device_bytes()?;
+        let mut own = Vec::new();
+        for d in &record.roster.devices {
+            if d.device_id != me {
+                own.push(hex_encode(&pamp::cbor::encode(&d.to_value())?));
+            }
+        }
+        let mut client = Client::join_with_identity(config, identity)?;
+        client.homes = homes;
+        client.my_locator = Some(hex_encode(&record.encode()?));
+        client.intro_secret = Some(hex_encode(intro_secret));
+        client.device_capability = Some(hex_encode(&device_cap));
+        client.sync_secret = Some(hex_encode(&sync_secret));
+        client.own_devices = own;
+        client.save()?;
+        Ok(client)
+    }
+
     /// This device as another device addresses it: account and device id.
     pub fn as_peer(&self) -> Result<PeerDevice> {
         Ok(PeerDevice::new(
@@ -2843,10 +2953,17 @@ impl Client {
             role: 1,
             status: 1,
         };
+        let mut devices = vec![entry];
+        for hex in &self.own_devices {
+            let d = pamp::DeviceEntry::from_value(&pamp::cbor::decode(&hex_decode(hex)?)?)?;
+            if d.device_id != devices[0].device_id {
+                devices.push(d);
+            }
+        }
         let mut roster = pamp::Roster {
             account_id: self.identity.account_bytes()?,
             version,
-            devices: vec![entry],
+            devices,
             root_sig: Vec::new(),
             signer: 0,
             signer_device: None,
@@ -3311,7 +3428,7 @@ pub fn ack_input(
     pamp::ack_input(home_id, seq, envelope, bucket, mailbox_token).expect("ack input encodes")
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
