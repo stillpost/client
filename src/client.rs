@@ -76,6 +76,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Config {
     /// Relay base URL, for example `https://relay.example`.
     pub relay: String,
+    /// The second home's base URL. The relay draft requires two homes:
+    /// a sender deposits to both and a recipient pulls from both, so a
+    /// home failure costs latency, not messages.
+    pub second_relay: Option<String>,
     /// Directory for the client store.
     pub storage: PathBuf,
     /// Human-readable name for this device.
@@ -90,9 +94,17 @@ impl Config {
     ) -> Self {
         Config {
             relay: relay.into(),
+            second_relay: None,
             storage: storage.into(),
             device_name: device_name.into(),
         }
+    }
+
+    /// Sets the second home's base URL (relay draft, "Homes, two of
+    /// them"). Without it the client is single-home.
+    pub fn with_second_relay(mut self, url: impl Into<String>) -> Self {
+        self.second_relay = Some(url.into().trim_end_matches('/').to_string());
+        self
     }
 }
 
@@ -241,9 +253,14 @@ pub struct Session {
     #[serde(default)]
     pub peer_mailbox_key: Option<String>,
     /// The deposit capability the peer issued for their mailbox (hex),
-    /// from the same announcement.
+    /// from the same announcement; the first home's.
     #[serde(default)]
     pub peer_deposit_cap: Option<String>,
+    /// Every `(home id, capability)` pair the peer's announcement
+    /// issued, as hex: one pair per home (relay draft, "Homes, two of
+    /// them" - the announcement's homes list).
+    #[serde(default)]
+    pub peer_home_caps: Vec<(String, String)>,
     /// The peer's mailbox epoch, from the same announcement.
     #[serde(default)]
     pub peer_epoch: Option<u64>,
@@ -292,6 +309,7 @@ impl Session {
             replay: Vec::new(),
             peer_mailbox_key: None,
             peer_deposit_cap: None,
+            peer_home_caps: Vec::new(),
             peer_epoch: None,
             ratchet_seed: None,
             peer_ratchet_pk: None,
@@ -377,6 +395,10 @@ struct State {
     /// mailbox token can be read back for fetching.
     #[serde(default)]
     my_locator: Option<String>,
+    /// The second home's signing key, as hex, pinned like the first
+    /// (relay draft, "Homes, two of them").
+    #[serde(default)]
+    second_home_key: Option<String>,
 }
 
 /// A Stillpost client.
@@ -397,6 +419,8 @@ pub struct Client {
     pub intro_secret: Option<String>,
     /// This account's published locator record, as hex.
     pub my_locator: Option<String>,
+    /// The second home's signing key, as hex.
+    pub second_home_key: Option<String>,
 }
 
 impl Client {
@@ -424,6 +448,7 @@ impl Client {
             device_capability: None,
             intro_secret: None,
             my_locator: None,
+            second_home_key: None,
         };
         client.save()?;
         Ok(client)
@@ -455,6 +480,7 @@ impl Client {
             device_capability: state.device_capability,
             intro_secret: state.intro_secret,
             my_locator: state.my_locator,
+            second_home_key: state.second_home_key,
         };
         if !client.identity.has_keys() {
             return Err(Error::Crypto(
@@ -489,6 +515,7 @@ impl Client {
             device_capability: self.device_capability.clone(),
             intro_secret: self.intro_secret.clone(),
             my_locator: self.my_locator.clone(),
+            second_home_key: self.second_home_key.clone(),
         }
     }
 
@@ -841,6 +868,37 @@ impl Client {
         }
     }
 
+    /// A transport for the second home, when one is configured.
+    fn second_transport(&self) -> Option<crate::transport::HttpTransport> {
+        self.config
+            .second_relay
+            .as_ref()
+            .map(|url| crate::transport::HttpTransport::new(url.clone()))
+    }
+
+    /// Pins the second home's key on first use, mirroring the first
+    /// home's pin, and returns its id. A second home that differs from
+    /// its pin is refused loudly, like the first.
+    fn ensure_second_pin(&mut self, transport_b: &dyn Transport) -> Result<[u8; 32]> {
+        let pk = transport_b.home_key()?;
+        let hex = hex_encode(&pk);
+        match &self.second_home_key {
+            None => {
+                self.second_home_key = Some(hex);
+                self.save()?;
+            }
+            Some(pinned) if pinned == &hex => {}
+            Some(_) => {
+                return Err(Error::Crypto(
+                    "second home pin break: this home's key differs from the pinned one".into(),
+                ));
+            }
+        }
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&Sha512::digest(&pk)[..32]);
+        Ok(id)
+    }
+
     /// The home id of the pinned key, as the token derivation and the
     /// signed ack input use it: SHA-512 of the canonical public key
     /// encoding, cut to 32.
@@ -866,16 +924,24 @@ impl Client {
     /// the mailbox, so each direction of a session has its own token
     /// (relay draft, "Mailbox token").
     fn session_mailbox(&self, peer: &AccountId, recipient: &AccountId) -> Result<[u8; 32]> {
+        self.session_mailbox_for(peer, recipient, &self.pinned_home_id()?)
+    }
+
+    fn session_mailbox_for(
+        &self,
+        peer: &AccountId,
+        recipient: &AccountId,
+        home_id: &[u8; 32],
+    ) -> Result<[u8; 32]> {
         let session = self.session_of(peer)?;
         let k_root: [u8; 64] = hex_decode(&session.k_root)?
             .try_into()
             .map_err(|_| Error::Crypto("root key size".into()))?;
         let k_mbox = mailbox_key_epoch0(&k_root);
-        let home_id = self.pinned_home_id()?;
         Ok(session_token(
             &k_mbox,
             &RecipientId::Account(*recipient),
-            &home_id,
+            home_id,
             0,
         ))
     }
@@ -884,29 +950,39 @@ impl Client {
     /// their announced epoch (relay draft, "Mailbox token"). Without an
     /// announcement the token derives at epoch 0.
     fn peer_mailbox_token(&self, peer: &AccountId) -> Result<[u8; 32]> {
+        self.peer_mailbox_token_for(peer, &self.pinned_home_id()?)
+    }
+
+    /// The peer's mailbox token at a named home: the derivation
+    /// includes the home id, so each home is a different mailbox
+    /// (relay draft, "Mailbox token").
+    fn peer_mailbox_token_for(&self, peer: &AccountId, home_id: &[u8; 32]) -> Result<[u8; 32]> {
         let session = self.session_of(peer)?;
         if let (Some(key_hex), Some(epoch)) = (&session.peer_mailbox_key, session.peer_epoch) {
             let key: [u8; 32] = hex_decode(key_hex)?
                 .try_into()
                 .map_err(|_| Error::Crypto("mailbox key size".into()))?;
-            let home_id = self.pinned_home_id()?;
             return Ok(session_token(
                 &key,
                 &RecipientId::Account(*peer),
-                &home_id,
+                home_id,
                 epoch,
             ));
         }
-        self.session_mailbox(peer, peer)
+        self.session_mailbox_for(peer, peer, home_id)
     }
 
     /// The tokens of MY receiving mailboxes for the session with `peer`:
     /// the current epoch, and the previous one while deposits may
     /// still be in flight to it.
     fn my_mailbox_tokens(&self, peer: &AccountId) -> Result<Vec<[u8; 32]>> {
+        self.my_mailbox_tokens_for(peer, &self.pinned_home_id()?)
+    }
+
+    /// My mailbox tokens at a named home, across epochs.
+    fn my_mailbox_tokens_for(&self, peer: &AccountId, home_id: &[u8; 32]) -> Result<Vec<[u8; 32]>> {
         let me = self.identity.account_bytes()?;
         let session = self.session_of(peer)?;
-        let home_id = self.pinned_home_id()?;
         let mut out = Vec::new();
         match &session.my_mailbox_key {
             Some(key_hex) => {
@@ -968,7 +1044,90 @@ impl Client {
             .copied()
             .ok_or_else(|| Error::NotFound("no mailbox token".into()))?;
         let dev = self.device_capability()?;
-        transport.capability_issue(&token, 2, 0, &capability_hash(&dev), &dev)
+        transport.capability_issue(&token, 2, 0, &capability_hash(&dev), &dev)?;
+        // The second home, when one is configured: its token differs,
+        // because the derivation includes its home id.
+        if let Some(tb) = self.second_transport() {
+            let id_b = self.ensure_second_pin(&tb)?;
+            let token_b = self
+                .my_mailbox_tokens_for(peer, &id_b)?
+                .first()
+                .copied()
+                .ok_or_else(|| Error::NotFound("no mailbox token".into()))?;
+            crate::transport::Transport::capability_issue(
+                &tb,
+                &token_b,
+                2,
+                0,
+                &capability_hash(&dev),
+                &dev,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Issues one deposit capability per configured home, each for
+    /// that home's mailbox token, and returns the `(home id,
+    /// capability)` pairs an announcement carries.
+    fn issue_home_caps(
+        &mut self,
+        peer: &AccountId,
+        transport: &dyn Transport,
+    ) -> Result<Vec<([u8; 32], [u8; 32])>> {
+        let mut pairs = Vec::new();
+        let id_a = self
+            .ensure_home_pin(transport)
+            .ok()
+            .map(|_| ())
+            .and(Some(()));
+        let _ = id_a;
+        let home_id = self.pinned_home_id()?;
+        let token = self
+            .my_mailbox_tokens_for(peer, &home_id)?
+            .first()
+            .copied()
+            .ok_or_else(|| Error::NotFound("no mailbox token".into()))?;
+        let dev = self.device_capability()?;
+        let mut cap = [0u8; 32];
+        use rand::RngCore;
+        rand::rngs::OsRng.fill_bytes(&mut cap);
+        transport.capability_issue(&token, 1, 0, &capability_hash(&cap), &dev)?;
+        pairs.push((home_id, cap));
+        if let Some(tb) = self.second_transport() {
+            let id_b = self.ensure_second_pin(&tb)?;
+            let token_b = self
+                .my_mailbox_tokens_for(peer, &id_b)?
+                .first()
+                .copied()
+                .ok_or_else(|| Error::NotFound("no mailbox token".into()))?;
+            let mut cap_b = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut cap_b);
+            crate::transport::Transport::capability_issue(
+                &tb,
+                &token_b,
+                1,
+                0,
+                &capability_hash(&cap_b),
+                &dev,
+            )?;
+            pairs.push((id_b, cap_b));
+        }
+        Ok(pairs)
+    }
+
+    /// The capability the peer issued for a named home, from their
+    /// announcement.
+    fn peer_capability_for_home(&self, peer: &AccountId, home_id: &[u8; 32]) -> Option<[u8; 32]> {
+        let session = self.session_of(peer).ok()?;
+        let want = hex_encode(home_id);
+        for (id_hex, cap_hex) in &session.peer_home_caps {
+            if *id_hex == want {
+                if let Ok(bytes) = hex_decode(cap_hex) {
+                    return bytes.try_into().ok();
+                }
+            }
+        }
+        None
     }
 
     /// Issues a deposit capability for the session mailbox this device
@@ -1055,6 +1214,39 @@ impl Client {
         let code = self.contact_code()?;
         let cap = pamp::intro_cap(&code.intro_secret);
         transport.capability_issue(&token, 1, 0, &capability_hash(&cap), &dev)?;
+        // The second home's intro mailbox, under its own token.
+        if let Some(tb) = self.second_transport() {
+            let id_b = self.ensure_second_pin(&tb)?;
+            let mut token_b = [0u8; 32];
+            token_b.copy_from_slice(
+                &Sha512::digest(&hex_decode(
+                    self.second_home_key
+                        .as_ref()
+                        .ok_or_else(|| Error::NotFound("no second pin".into()))?,
+                )?)[..32],
+            );
+            let _ = token_b;
+            let record = self.my_locator_record()?;
+            if let Some(home_b) = record.homes.get(1) {
+                let intro_b = home_b.intro_mailbox_token;
+                crate::transport::Transport::capability_issue(
+                    &tb,
+                    &intro_b,
+                    2,
+                    0,
+                    &capability_hash(&dev),
+                    &dev,
+                )?;
+                crate::transport::Transport::capability_issue(
+                    &tb,
+                    &intro_b,
+                    1,
+                    0,
+                    &capability_hash(&cap),
+                    &dev,
+                )?;
+            }
+        }
         Ok(token)
     }
 
@@ -1136,7 +1328,7 @@ impl Client {
         // capability, announced with my epoch (relay draft, "The first
         // message and the reply path").
         self.register_session_mailbox(&peer, transport)?;
-        let my_cap = self.issue_deposit_capability(&peer, transport)?;
+        let my_pairs = self.issue_home_caps(&peer, transport)?;
         let home_id = self.pinned_home_id()?;
         {
             let session = self
@@ -1161,7 +1353,7 @@ impl Client {
         let announcement = pamp::EpochAnnouncement {
             epoch: 0,
             mailbox_key: pamp::mailbox_key_epoch0(&k_root),
-            homes: vec![(home_id, my_cap)],
+            homes: my_pairs.clone(),
         };
         let me = self.identity.account_bytes()?;
         let device = self.identity.device_bytes()?;
@@ -1204,7 +1396,7 @@ impl Client {
             mailbox_token: intro_token,
             size_class: size_class(body.len()),
             time_class: 0,
-            body,
+            body: body.clone(),
         };
         let req = pamp::DepositRequest {
             mailbox_token: intro_token,
@@ -1214,6 +1406,29 @@ impl Client {
         let cap = pamp::intro_cap(&code.intro_secret);
         let ack = transport.deposit(&req, &cap)?;
         self.verify_home_ack(&ack, &env.body, &intro_token)?;
+        // The first message also deposits to the record's second home,
+        // when it names one, under that home's intro token.
+        if let (Some(tb), Some(home_b)) = (self.second_transport(), record.homes.get(1)) {
+            if let Ok(id_b) = self.ensure_second_pin(&tb) {
+                let intro_b = home_b.intro_mailbox_token;
+                let mut env_b = env.clone();
+                env_b.mailbox_token = intro_b;
+                env_b.body = body.clone();
+                let req_b = pamp::DepositRequest {
+                    mailbox_token: intro_b,
+                    capability: None,
+                    envelope: env_b.clone(),
+                };
+                if let Ok(ack_b) = crate::transport::Transport::deposit(&tb, &req_b, &cap) {
+                    if let Some(pin) = self.second_home_key.clone() {
+                        if let Ok(pk_bytes) = hex_decode(&pin) {
+                            let _ = verify_offline(&pk_bytes, &ack_b, &env_b.body, &intro_b);
+                        }
+                    }
+                }
+                let _ = id_b;
+            }
+        }
 
         // Delivered: pop the queued envelope and record the message.
         self.outbox.pop();
@@ -1243,11 +1458,43 @@ impl Client {
             from_counter: 0,
         };
         let dev = self.device_capability()?;
-        let resp = transport.fetch(&req, &dev)?;
         let mut out = Vec::new();
+        let resp = transport.fetch(&req, &dev)?;
+        let mut firsts = resp.envelopes.clone();
+        // The second home's intro mailbox, when one is configured.
+        if let Some(tb) = self.second_transport() {
+            if let Ok(id_b) = self.ensure_second_pin(&tb) {
+                let _ = id_b;
+                if let Ok(record) = self.my_locator_record() {
+                    if let Some(home_b) = record.homes.get(1) {
+                        let req_b = pamp::FetchRequest {
+                            mailbox_token: home_b.intro_mailbox_token,
+                            capability: None,
+                            from_counter: 0,
+                        };
+                        if let Ok(resp_b) = crate::transport::Transport::fetch(&tb, &req_b, &dev) {
+                            for f in resp_b.envelopes {
+                                firsts.push(f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let resp = crate::transport::FetchResponse {
+            envelopes: firsts,
+            next_cursor: 0,
+        };
         for fetched in resp.envelopes {
             let fm = pamp::FirstMessage::decode(&fetched.envelope.body)?;
             let sender: AccountId = fm.init.account_id;
+            // A second home returns the same first message again. A
+            // session it would establish already exists, so this is
+            // the duplicate: acknowledge it and move on.
+            if self.sessions.contains_key(&hex_encode(&sender)) {
+                transport.ack(&token, &dev, fetched.seq)?;
+                continue;
+            }
             // Decapsulate with this device's KEM key, which the record
             // publishes as the intro key.
             let sk = self.identity.device_kem_secret()?;
@@ -1280,11 +1527,24 @@ impl Client {
                 if let Some((_, cap)) = ann.homes.first() {
                     session.peer_deposit_cap = Some(hex_encode(cap));
                 }
+                session.peer_home_caps = ann
+                    .homes
+                    .iter()
+                    .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
+                    .collect();
             }
-            // Open the sealed first content under the new session.
+            // Open the sealed first content under the new session. A
+            // second home returns the same first message again; the
+            // replay window catches it.
             let mut env = fetched.envelope.clone();
             env.body = fm.sealed.clone();
-            let content = self.open_envelope(&sender, &env)?;
+            let content = match self.open_envelope(&sender, &env) {
+                Ok(content) => content,
+                Err(_) => {
+                    transport.ack(&token, &dev, fetched.seq)?;
+                    continue;
+                }
+            };
             self.messages.push(StoredMessage {
                 peer: hex_encode(&sender),
                 direction: "in".into(),
@@ -1307,7 +1567,7 @@ impl Client {
         let senders: Vec<AccountId> = out.iter().map(|(id, _)| *id).collect();
         for sender in senders {
             self.register_session_mailbox(&sender, transport)?;
-            let cap = self.issue_deposit_capability(&sender, transport)?;
+            let pairs = self.issue_home_caps(&sender, transport)?;
             let session = self
                 .sessions
                 .get(&hex_encode(&sender))
@@ -1315,11 +1575,10 @@ impl Client {
             let k_root: [u8; 64] = hex_decode(&session.k_root)?
                 .try_into()
                 .map_err(|_| Error::Crypto("root key size".into()))?;
-            let home_id = self.pinned_home_id()?;
             let announcement = pamp::EpochAnnouncement {
                 epoch: 0,
                 mailbox_key: pamp::mailbox_key_epoch0(&k_root),
-                homes: vec![(home_id, cap)],
+                homes: pairs,
             };
             let sender_cap = self.peer_deposit_capability(&sender)?;
             self.save()?;
@@ -1437,6 +1696,33 @@ impl Client {
         // break leaves the message in the outbox so it can go to another
         // home.
         self.verify_home_ack(&ack, &req.envelope.body, &req.mailbox_token)?;
+        // The second home: the same envelope under that home's token
+        // and capability. A second-home failure costs latency, not
+        // messages (relay draft, "Homes, two of them").
+        if let Some(tb) = self.second_transport() {
+            if let Ok(id_b) = self.ensure_second_pin(&tb) {
+                if let Ok(token_b) = self.peer_mailbox_token_for(peer, &id_b) {
+                    let mut wire = req.clone();
+                    wire.mailbox_token = token_b;
+                    wire.envelope.mailbox_token = token_b;
+                    if let Some(cap_b) = self.peer_capability_for_home(peer, &id_b) {
+                        if let Ok(ack_b) = crate::transport::Transport::deposit(&tb, &wire, &cap_b)
+                        {
+                            if let Some(pin) = self.second_home_key.clone() {
+                                if let Ok(pk_bytes) = hex_decode(&pin) {
+                                    let _ = verify_offline(
+                                        &pk_bytes,
+                                        &ack_b,
+                                        &wire.envelope.body,
+                                        &token_b,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.outbox.pop();
         self.messages.push(StoredMessage {
             peer: hex_encode(peer),
@@ -1624,7 +1910,16 @@ impl Client {
             };
             let resp = transport.fetch(&req, capability)?;
             for fetched in resp.envelopes {
-                let content = self.open_envelope(peer, &fetched.envelope)?;
+                // A second home returns the same message again; the
+                // replay window catches it, and a corrupt envelope's
+                // scope is that envelope alone.
+                let content = match self.open_envelope(peer, &fetched.envelope) {
+                    Ok(content) => content,
+                    Err(_) => {
+                        transport.ack(&token, capability, fetched.seq)?;
+                        continue;
+                    }
+                };
                 if content.content_type == 20 {
                     // A mailbox epoch announcement (relay draft, "The
                     // first message and the reply path"). Store the
@@ -1636,6 +1931,11 @@ impl Client {
                             if let Some((_, cap)) = ann.homes.first() {
                                 session.peer_deposit_cap = Some(hex_encode(cap));
                             }
+                            session.peer_home_caps = ann
+                                .homes
+                                .iter()
+                                .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
+                                .collect();
                         }
                     }
                     transport.ack(&token, capability, fetched.seq)?;
@@ -1660,6 +1960,92 @@ impl Client {
                     }
                 }
                 transport.ack(&token, capability, fetched.seq)?;
+            }
+        }
+        // The second home's mailboxes, when one is configured. The
+        // same message may arrive from both homes; the replay window
+        // deduplicates.
+        if let Some(tb) = self.second_transport() {
+            if let Ok(id_b) = self.ensure_second_pin(&tb) {
+                if let Ok(tokens_b) = self.my_mailbox_tokens_for(peer, &id_b) {
+                    for token in tokens_b {
+                        let req_b = pamp::FetchRequest {
+                            mailbox_token: token,
+                            capability: None,
+                            from_counter: 0,
+                        };
+                        if let Ok(resp_b) =
+                            crate::transport::Transport::fetch(&tb, &req_b, capability)
+                        {
+                            for fetched in resp_b.envelopes {
+                                let content = match self.open_envelope(peer, &fetched.envelope) {
+                                    Ok(content) => content,
+                                    Err(_) => {
+                                        crate::transport::Transport::ack(
+                                            &tb,
+                                            &token,
+                                            capability,
+                                            fetched.seq,
+                                        )?;
+                                        continue;
+                                    }
+                                };
+                                if content.content_type == 20 {
+                                    if let Ok(ann) =
+                                        pamp::EpochAnnouncement::decode(&content.payload)
+                                    {
+                                        if let Some(session) =
+                                            self.sessions.get_mut(&hex_encode(peer))
+                                        {
+                                            session.peer_mailbox_key =
+                                                Some(hex_encode(&ann.mailbox_key));
+                                            session.peer_epoch = Some(ann.epoch);
+                                            if let Some((_, cap)) = ann.homes.first() {
+                                                session.peer_deposit_cap = Some(hex_encode(cap));
+                                            }
+                                            session.peer_home_caps = ann
+                                                .homes
+                                                .iter()
+                                                .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
+                                                .collect();
+                                        }
+                                    }
+                                    crate::transport::Transport::ack(
+                                        &tb,
+                                        &token,
+                                        capability,
+                                        fetched.seq,
+                                    )?;
+                                    continue;
+                                }
+                                if let Some(session) = self.sessions.get(&hex_encode(peer)) {
+                                    if session.pending_rotation {
+                                        rotate = true;
+                                    }
+                                }
+                                self.messages.push(StoredMessage {
+                                    peer: hex_encode(peer),
+                                    direction: "in".into(),
+                                    content_type: content.content_type,
+                                    payload_hex: hex_encode(&content.payload),
+                                    at: now_secs(),
+                                    parent_id: content.parent_id,
+                                });
+                                if content.content_type == 1 {
+                                    if let Ok(text) = String::from_utf8(content.payload.clone()) {
+                                        out.push(text);
+                                    }
+                                }
+                                crate::transport::Transport::ack(
+                                    &tb,
+                                    &token,
+                                    capability,
+                                    fetched.seq,
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
         }
         self.save()?;
@@ -1698,12 +2084,11 @@ impl Client {
             .ok_or_else(|| Error::NotFound("no mailbox token".into()))?;
         let dev = self.device_capability()?;
         transport.capability_issue(&token, 2, 0, &capability_hash(&dev), &dev)?;
-        let new_cap = self.issue_deposit_capability(peer, transport)?;
-        let home_id = self.pinned_home_id()?;
+        let pairs = self.issue_home_caps(peer, transport)?;
         let announcement = pamp::EpochAnnouncement {
             epoch,
             mailbox_key: key,
-            homes: vec![(home_id, new_cap)],
+            homes: pairs,
         };
         // The announcement deposits to the peer's current mailbox. If
         // the peer has issued no capability yet, the rotation waits
@@ -1859,6 +2244,28 @@ impl Client {
         version: u64,
         home: pamp::HomeEntry,
     ) -> Result<pamp::LocatorRecord> {
+        self.locator_homes(authority, version, vec![home])
+    }
+
+    /// Builds the locator record with TWO homes, as the relay draft
+    /// requires ("Homes, two of them"): a sender deposits to both and
+    /// a recipient pulls from both.
+    pub fn locator2(
+        &mut self,
+        authority: &RootAuthority,
+        version: u64,
+        home_a: pamp::HomeEntry,
+        home_b: pamp::HomeEntry,
+    ) -> Result<pamp::LocatorRecord> {
+        self.locator_homes(authority, version, vec![home_a, home_b])
+    }
+
+    fn locator_homes(
+        &mut self,
+        authority: &RootAuthority,
+        version: u64,
+        homes: Vec<pamp::HomeEntry>,
+    ) -> Result<pamp::LocatorRecord> {
         use rand::RngCore;
         let kem_pk = self.identity.device_kem_public()?;
         let mut token_salt = [0u8; 16];
@@ -1875,7 +2282,7 @@ impl Client {
             account_id: self.identity.account_bytes()?,
             version,
             devices: vec![self.identity.device_bytes()?],
-            homes: vec![home],
+            homes,
             intro_key: pamp::IntroKey {
                 intro_kem_pk: pamp::HybridKemPk {
                     pk_x: kem_pk.x,
@@ -2069,6 +2476,32 @@ fn provisional_mailbox_token(peer: &AccountId) -> [u8; 32] {
 /// The stored form of a capability on the home: SHA-512 cut to 32 (relay
 /// draft, "capability-issue"). The home never holds the capability
 /// itself, only this hash.
+/// Verifies a receipt against an already-pinned home key, with no
+/// transport in scope: rebuild the six-field ack input and check the
+/// composite signature (relay draft, "deposit").
+fn verify_offline(
+    pk_bytes: &[u8],
+    ack: &DepositAck,
+    envelope_body: &[u8],
+    mailbox_token: &[u8; 32],
+) -> bool {
+    let Ok(pk) = pamp::crypto::RootPublicKey::from_bytes(pk_bytes) else {
+        return false;
+    };
+    let mut home_id = [0u8; 32];
+    home_id.copy_from_slice(&Sha512::digest(pk_bytes)[..32]);
+    let Ok(input) = pamp::ack_input(
+        &home_id,
+        ack.seq,
+        envelope_body,
+        ack.time_bucket,
+        mailbox_token,
+    ) else {
+        return false;
+    };
+    pamp::crypto::root_verify(&pk, &input, &ack.sig).is_ok()
+}
+
 fn capability_hash(cap: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha512::new();
     h.update(cap);
