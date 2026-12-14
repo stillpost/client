@@ -143,6 +143,24 @@ async fn a_paired_device_joins_the_conversation() {
         got.sort();
         assert_eq!(got, vec!["laptop again", "phone again"]);
 
+        // History transfer: the phone sends the laptop everything. The
+        // laptop gains what predates it ("hi bob", the first contact) and
+        // does not duplicate what it already had.
+        let sent = alice.send_history(&laptop_id, 0, &t).unwrap();
+        assert!(sent >= 3, "{sent}");
+        laptop.receive_own(&t).unwrap();
+        let count = |c: &Client, dir: &str, text: &str| {
+            c.messages
+                .iter()
+                .filter(|m| m.direction == dir && m.payload() == text.as_bytes())
+                .count()
+        };
+        assert_eq!(count(&laptop, "out", "hi bob"), 1);
+        assert_eq!(count(&laptop, "in", "to every alice"), 1, "no duplicate");
+        assert_eq!(count(&laptop, "out", "phone again"), 1, "no duplicate");
+        laptop.synced_sent.clear();
+        laptop.synced_received.clear();
+
         // A room: each device is its own leaf. The phone creates it with
         // Bob; the laptop (over its own-device session) and Bob join.
         let room = alice.create_room_at(&[bob_id], &url, &t).unwrap();

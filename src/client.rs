@@ -450,6 +450,9 @@ struct State {
     /// A pairing this device offered and has not completed: the PSK hex.
     #[serde(default)]
     pending_pair: Option<String>,
+    /// History owed to a paired device: (device id hex, since).
+    #[serde(default)]
+    pending_history: Option<(String, u64)>,
     /// The ack log, each entry the hex of its CBOR.
     #[serde(default)]
     ack_log: Vec<String>,
@@ -543,10 +546,15 @@ pub struct Client {
     pub sync_secret: Option<String>,
     /// A pairing this device offered, its PSK hex.
     pub pending_pair: Option<String>,
+    /// History owed to a paired device: (device id hex, since), sent once
+    /// that device's session can take it.
+    pub pending_history: Option<(String, u64)>,
     /// Messages this account's other devices sent, as their transcripts
     /// arrive: `(peer account, text)`. Not persisted; a caller drains it
     /// to show them (the messages themselves are stored).
     pub synced_sent: Vec<(AccountId, String)>,
+    /// Received messages that arrived by history transfer, likewise.
+    pub synced_received: Vec<(AccountId, String)>,
     /// This device's recent fetches and acks, for the sync blob's ack
     /// log (relay draft, "Divergence receipts"), newest last.
     pub ack_log: Vec<pamp::AckLogEntry>,
@@ -659,7 +667,9 @@ impl Client {
             own_devices: Vec::new(),
             sync_secret: None,
             pending_pair: None,
+            pending_history: None,
             synced_sent: Vec::new(),
+            synced_received: Vec::new(),
             ack_log: Vec::new(),
             homes,
         };
@@ -702,7 +712,9 @@ impl Client {
             own_devices: state.own_devices,
             sync_secret: state.sync_secret,
             pending_pair: state.pending_pair,
+            pending_history: state.pending_history,
             synced_sent: Vec::new(),
+            synced_received: Vec::new(),
             ack_log: state
                 .ack_log
                 .iter()
@@ -754,6 +766,7 @@ impl Client {
             own_devices: self.own_devices.clone(),
             sync_secret: self.sync_secret.clone(),
             pending_pair: self.pending_pair.clone(),
+            pending_history: self.pending_history.clone(),
             ack_log: self
                 .ack_log
                 .iter()
@@ -2497,6 +2510,86 @@ impl Client {
         }
     }
 
+    /// Sends this device's message history to another device of this
+    /// account (devices draft, "Joining": the user chooses none, the last
+    /// 30 days, or everything; history never travels through a stored
+    /// relay blob, so it goes over the two devices' own session as
+    /// transcripts, type 22, with fields 5 and 6). `since` is a Unix time;
+    /// 0 sends everything. Returns how many messages went.
+    pub fn send_history(
+        &mut self,
+        device: &[u8; 16],
+        since: u64,
+        transport: &dyn Transport,
+    ) -> Result<usize> {
+        let me = self.account_id()?;
+        let to = PeerDevice::new(me, *device);
+        let cap = self.peer_device_capability(&to)?;
+        let items: Vec<StoredMessage> = self
+            .messages
+            .iter()
+            .filter(|m| m.at >= since)
+            .filter(|m| !matches!(m.content_type, 12 | 13 | 14 | 20 | 21 | 22))
+            .filter(|m| m.peer != hex_encode(&me))
+            .cloned()
+            .collect();
+        let mut sent = 0;
+        for m in items {
+            let Ok(peer) = hex_decode(&m.peer) else {
+                continue;
+            };
+            let item = pamp::cbor::Value::Map(vec![
+                (pamp::cbor::Value::Uint(1), pamp::cbor::Value::Bytes(peer)),
+                (
+                    pamp::cbor::Value::Uint(2),
+                    pamp::cbor::Value::Uint(m.content_type),
+                ),
+                (
+                    pamp::cbor::Value::Uint(3),
+                    pamp::cbor::Value::Bytes(m.payload()),
+                ),
+                (
+                    pamp::cbor::Value::Uint(4),
+                    pamp::cbor::Value::Uint(m.parent_id),
+                ),
+                (
+                    pamp::cbor::Value::Uint(5),
+                    pamp::cbor::Value::Uint(u64::from(m.direction == "in")),
+                ),
+                (pamp::cbor::Value::Uint(6), pamp::cbor::Value::Uint(m.at)),
+            ]);
+            let bytes = pamp::cbor::encode(&item)?;
+            self.send_with_device(&to, 22, &bytes, 0, transport, &cap)?;
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
+    /// Owes a paired device its history from `since` (0: everything);
+    /// it goes once that device's session can take it.
+    pub fn owe_history(&mut self, device: &[u8; 16], since: u64) -> Result<()> {
+        self.pending_history = Some((hex_encode(device), since));
+        self.save()
+    }
+
+    fn flush_history(&mut self, transport: &dyn Transport) {
+        let Some((dev_hex, since)) = self.pending_history.clone() else {
+            return;
+        };
+        let Ok(dev) = hex_decode(&dev_hex) else { return };
+        let Ok(dev): std::result::Result<[u8; 16], _> = dev.try_into() else {
+            return;
+        };
+        let Ok(me) = self.account_id() else { return };
+        if self.peer_device_capability(&PeerDevice::new(me, dev)).is_err() {
+            return;
+        }
+        if self.send_history(&dev, since, transport).is_ok() {
+            self.pending_history = None;
+            let _ = self.save();
+        }
+    }
+
     /// Reads this account's other devices: the transcripts of what they
     /// sent, stored as this account's outgoing messages and queued in
     /// [`Self::synced_sent`]. Returns how many arrived.
@@ -2529,20 +2622,44 @@ impl Client {
         ) else {
             return;
         };
+        // History transfer (pinned for -01): field 5 is the direction, 0
+        // sent (the default) or 1 received, and field 6 the original
+        // time.
+        let (Ok(incoming), Ok(at)) = (r.opt_uint(5), r.opt_uint(6)) else {
+            return;
+        };
         if r.finish().is_err() {
             return;
         }
-        self.messages.push(StoredMessage {
+        let incoming = incoming == Some(1);
+        let entry = StoredMessage {
             peer: hex_encode(&peer),
-            direction: "out".into(),
+            direction: if incoming { "in" } else { "out" }.into(),
             content_type: ct,
             payload_hex: hex_encode(&payload),
-            at: now_secs(),
+            at: at.unwrap_or_else(now_secs),
             parent_id: parent,
-        });
+        };
+        // A transfer may repeat what this device already holds, under
+        // this device's own receive time: the same message within five
+        // minutes is the same message.
+        if self.messages.iter().any(|m| {
+            m.peer == entry.peer
+                && m.direction == entry.direction
+                && m.content_type == entry.content_type
+                && m.at.abs_diff(entry.at) <= 300
+                && m.payload_hex == entry.payload_hex
+        }) {
+            return;
+        }
+        self.messages.push(entry);
         if ct == 1 {
             if let Ok(text) = String::from_utf8(payload) {
-                self.synced_sent.push((peer, text));
+                if incoming {
+                    self.synced_received.push((peer, text));
+                } else {
+                    self.synced_sent.push((peer, text));
+                }
             }
         }
     }
@@ -2803,6 +2920,11 @@ impl Client {
         let mut out = Vec::new();
         for d in self.peer_devices(peer) {
             out.extend(self.receive_from_device(&d, transport, capability)?);
+        }
+        // History owed to one of this account's devices goes as soon as
+        // that device's session has announced its mailbox.
+        if self.account_id().ok() == Some(*peer) {
+            self.flush_history(transport);
         }
         Ok(out)
     }
