@@ -32,11 +32,12 @@
 //!    devices through their intro mailboxes, so its contacts reach it
 //!    too (per-device sessions).
 //!
-//! Roster signing here uses the root authority (the devices draft's
-//! first path: the phrase derives the root key for that one signature).
-//! The device-signed path under the signer rules is not in this pass.
-//! Neither is history transfer (the draft's default is none) or the
-//! device-to-device session the draft runs with the PSK.
+//! The roster is signed by the root authority when the caller holds it
+//! (the devices draft's first path: the phrase derives the root key for
+//! that one signature), and otherwise by this device under the signer
+//! rules, the record then carrying the roster chain (locator field 15,
+//! pinned for -01). The device-to-device session the draft runs with
+//! the PSK is not in this pass: own devices meet by first contact.
 
 use pamp::cbor::{MapReader, Value, decode, encode};
 use pamp::pairing::{KeyBundle, PairingKeys, PairingPayload};
@@ -245,7 +246,7 @@ impl Client {
     /// intro mailboxes, and sends the grant. Returns the new device's id.
     pub fn pair_accept(
         &mut self,
-        authority: &RootAuthority,
+        authority: Option<&RootAuthority>,
         transport: &dyn Transport,
     ) -> Result<[u8; 16]> {
         let psk: [u8; 32] = hex::decode(
@@ -292,8 +293,13 @@ impl Client {
         self.add_own_device(entry)?;
         // The new roster, in a new record over the same homes.
         let current = self.my_locator_record()?;
-        let record =
-            self.locator_with_homes(authority, current.version + 1, current.homes.clone())?;
+        // Root-signed when the root authority is at hand; otherwise this
+        // device signs the roster under the signer rules and the record
+        // carries the chain back to the last root-signed roster.
+        let record = match authority {
+            Some(a) => self.locator_with_homes(a, current.version + 1, current.homes.clone())?,
+            None => self.locator_by_device(current.version + 1, current.homes.clone())?,
+        };
         self.register_intro_mailbox(transport)?;
         self.publish_locator(transport)?;
         // The new device fetches the intro mailboxes with its own

@@ -66,7 +66,7 @@ async fn a_paired_device_joins_the_conversation() {
             &payload,
         )
         .unwrap();
-        let laptop_id = alice.pair_accept(&alice_auth, &t).unwrap();
+        let laptop_id = alice.pair_accept(Some(&alice_auth), &t).unwrap();
         let mut laptop = pending.finish().unwrap();
         assert_eq!(laptop.account_id().unwrap(), alice_id);
         assert_eq!(laptop.identity.device_bytes().unwrap(), laptop_id);
@@ -222,5 +222,47 @@ async fn a_wrong_code_does_not_pair() {
             .err()
             .unwrap();
         assert!(err.to_string().contains("commitment"), "{err}");
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_adds_a_device_without_the_root_key() {
+    let url = spawn_relay().await;
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    tokio::task::block_in_place(|| {
+        let t = HttpTransport::new(&url);
+        let (mut phone, _authority) = account(&url, &dirs[0], "phone", 0x41);
+        let (mut bob, _) = account(&url, &dirs[1], "bob", 0x42);
+        // The phone pairs a laptop with no root key at hand.
+        let payload = phone.pair_offer().unwrap();
+        let pending =
+            Client::pair_join(Config::new(dirs[2].path().join("s"), "laptop"), &payload).unwrap();
+        phone.pair_accept(None, &t).unwrap();
+        let mut laptop = pending.finish().unwrap();
+        let record = phone.my_locator_record().unwrap();
+        assert_eq!(record.roster.signer, 1, "the roster is device-signed");
+        assert_eq!(
+            record.roster_chain.len(),
+            1,
+            "the chain reaches the root-signed roster"
+        );
+        // The laptop, also without the root key, adds a tablet: a chain
+        // of two steps.
+        let payload = laptop.pair_offer().unwrap();
+        let pending =
+            Client::pair_join(Config::new(dirs[3].path().join("s"), "tablet"), &payload).unwrap();
+        laptop.pair_accept(None, &t).unwrap();
+        let tablet = pending.finish().unwrap();
+        let record = laptop.my_locator_record().unwrap();
+        assert_eq!(record.roster_chain.len(), 2);
+        assert_eq!(record.roster.devices.len(), 3);
+        // A first lookup through the log verifies the whole chain: Bob
+        // finds the account and reaches all three devices.
+        let code = laptop.contact_code().unwrap();
+        let (found, _) = bob.first_contact(&code, "hi all three", &t).unwrap();
+        assert_eq!(found.record.roster.devices.len(), 3);
+        let alice_id = phone.account_id().unwrap();
+        assert_eq!(bob.peer_devices(&alice_id).len(), 3);
+        let _ = tablet;
     });
 }

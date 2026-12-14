@@ -3185,6 +3185,14 @@ impl Client {
 
     /// Builds this device's roster entry, signed by the root key.
     pub fn roster(&self, authority: &RootAuthority, version: u64) -> Result<pamp::Roster> {
+        let mut roster = self.roster_unsigned(version)?;
+        roster.root_sig = authority.sign(&roster.signing_input()?);
+        Ok(roster)
+    }
+
+    /// The roster this device would sign: itself and every other device
+    /// of the account it knows, unsigned (field 4 empty, signer root).
+    fn roster_unsigned(&self, version: u64) -> Result<pamp::Roster> {
         let now = now_secs();
         let sig_pk = self.identity.device_sig_public()?;
         let kem_pk = self.identity.device_kem_public()?;
@@ -3207,7 +3215,7 @@ impl Client {
                 devices.push(d);
             }
         }
-        let mut roster = pamp::Roster {
+        let roster = pamp::Roster {
             account_id: self.identity.account_bytes()?,
             version,
             devices,
@@ -3216,7 +3224,6 @@ impl Client {
             signer_device: None,
             custody: None,
         };
-        roster.root_sig = authority.sign(&roster.encode()?);
         Ok(roster)
     }
 
@@ -3485,9 +3492,37 @@ impl Client {
         self.locator_homes(authority, version, homes, None)
     }
 
+    /// Builds and stores this account's record signed by this device
+    /// instead of the root (devices draft, "Renewal": a current device
+    /// signs a roster update; the root key is not needed). The roster is
+    /// device-signed and the record carries the chain back to the last
+    /// root-signed roster (locator field 15, pinned for -01).
+    pub fn locator_by_device(
+        &mut self,
+        version: u64,
+        homes: Vec<pamp::HomeEntry>,
+    ) -> Result<pamp::LocatorRecord> {
+        if homes.is_empty() {
+            return Err(Error::NotFound(
+                "a locator record names at least one home".into(),
+            ));
+        }
+        self.locator_signed(None, version, homes, None)
+    }
+
     fn locator_homes(
         &mut self,
         authority: &RootAuthority,
+        version: u64,
+        homes: Vec<pamp::HomeEntry>,
+        effective_time: Option<u64>,
+    ) -> Result<pamp::LocatorRecord> {
+        self.locator_signed(Some(authority), version, homes, effective_time)
+    }
+
+    fn locator_signed(
+        &mut self,
+        authority: Option<&RootAuthority>,
         version: u64,
         homes: Vec<pamp::HomeEntry>,
         effective_time: Option<u64>,
@@ -3502,12 +3537,41 @@ impl Client {
         // the salt, never random (locator draft, "What it is").
         let account_id = self.identity.account_bytes()?;
         let contact_token = pamp::contact_token(&account_id, &token_salt);
-        let roster = self.roster(authority, version)?;
+        let me = self.identity.device_bytes()?;
+        let (roster, roster_chain) = match authority {
+            Some(a) => (self.roster(a, version)?, Vec::new()),
+            None => {
+                // The chain: the current record's chain and roster, back
+                // to the last root-signed one.
+                let current = self.my_locator_record()?;
+                let mut chain = if current.roster.signer == pamp::identity::roster_signer::ROOT {
+                    Vec::new()
+                } else {
+                    current.roster_chain.clone()
+                };
+                chain.push(current.roster.clone());
+                if chain.len() > pamp::locator::MAX_ROSTER_CHAIN {
+                    return Err(Error::Crypto(
+                        "the roster chain is full: sign the next roster with the root (--recover)"
+                            .into(),
+                    ));
+                }
+                let mut roster = self.roster_unsigned(current.roster.version + 1)?;
+                roster.sign_by_device(me, &self.identity.device_sig_secret()?)?;
+                (roster, chain)
+            }
+        };
+        let devices: Vec<[u8; 16]> = roster
+            .devices
+            .iter()
+            .filter(|d| d.status == pamp::identity::device_status::ACTIVE)
+            .map(|d| d.device_id)
+            .collect();
         let mut record = pamp::LocatorRecord {
             effective_time,
             account_id: self.identity.account_bytes()?,
             version,
-            devices: vec![self.identity.device_bytes()?],
+            devices,
             homes,
             intro_key: pamp::IntroKey {
                 intro_kem_pk: pamp::HybridKemPk {
@@ -3529,13 +3593,27 @@ impl Client {
             // 13: the root public key, so a first-contact sender can
             // verify the record; 14: the contact token's salt (locator
             // draft, "Schema" fields 13 and 14).
-            root_pk: authority.public().to_bytes(),
+            root_pk: self.identity.root_public()?.to_bytes(),
             token_salt,
+            roster_chain,
         };
-        // Field 8 signs fields 1-7, 10, 11, 13, 14 (and 12 when set),
+        // Field 8 signs fields 1-7, 10, 11, 13, 14, 15 (and 12 when set),
         // never field 9: the log fills the proof in later (locator
         // draft, "Signing").
-        record.root_sig = authority.sign(&record.signed_bytes()?);
+        match authority {
+            Some(a) => record.root_sig = a.sign(&record.signed_bytes()?),
+            None => {
+                record.signer = 1;
+                record.signer_device = Some(me);
+                record.root_sig = pamp::crypto::device_sign(
+                    &self.identity.device_sig_secret()?,
+                    &record.signed_bytes()?,
+                );
+            }
+        }
+        record
+            .verify_signature(now_secs())
+            .map_err(|e| Error::Crypto(format!("the new record does not verify: {e}")))?;
         self.intro_secret = Some(hex_encode(&intro_secret));
         self.my_locator = Some(hex_encode(&record.encode()?));
         self.save()?;
