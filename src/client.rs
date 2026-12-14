@@ -605,6 +605,7 @@ impl Client {
             ttl_seconds: 0,
             thread_id: 0,
             parent_id: 0,
+            parent_author: None,
         };
         self.seal_content(peer, content)
     }
@@ -1396,6 +1397,7 @@ impl Client {
                 ttl_seconds: 0,
                 thread_id: 0,
                 parent_id: 0,
+                parent_author: None,
             },
         )?;
         let fm = pamp::FirstMessage {
@@ -1696,6 +1698,7 @@ impl Client {
             ttl_seconds: 0,
             thread_id: 0,
             parent_id,
+            parent_author: None,
         };
         self.seal_content(peer, content)?;
         let item = self
@@ -1832,6 +1835,9 @@ impl Client {
             action,
             sdp: sdp.to_string(),
             candidates: candidates.to_vec(),
+            media_scheme: None,
+            chain_counter: None,
+            rebase: None,
         };
         let payload = call.encode()?;
         self.send_content(peer, 15, &payload, transport, capability)
@@ -2160,6 +2166,7 @@ impl Client {
             root_sig: Vec::new(),
             signer: 0,
             signer_device: None,
+            custody: None,
         };
         roster.root_sig = authority.sign(&roster.encode()?);
         Ok(roster)
@@ -2429,14 +2436,10 @@ impl Client {
             contact_token,
             issued_at: now_secs(),
             root_sig: Vec::new(),
-            kt_proof: pamp::KtProof {
-                tree_size: 0,
-                inclusion: Vec::new(),
-                consistency: Vec::new(),
-                vrf_output: Vec::new(),
-                witness_sigs: Vec::new(),
-                vrf_proof: Vec::new(),
-            },
+            // The record is not yet in the log: it carries the
+            // placeholder proof (relay draft, "locator-publish"; the
+            // form is pinned in pamp::KtProof::placeholder).
+            kt_proof: pamp::KtProof::placeholder(),
             roster,
             signer: 0,
             signer_device: None,
@@ -2476,40 +2479,26 @@ impl Client {
         self.save()
     }
 
-    /// Encrypts the sync payload and signs it with this device's key.
+    /// Encrypts the sync payload and signs it with this device's key, the
+    /// crate's own sealing (devices draft, "Rollback detection"): the
+    /// signature covers the version and the ciphertext, so a stale blob
+    /// is refused.
     pub fn sync_blob(&self, key: &[u8; 32]) -> Result<pamp::SyncBlob> {
-        let payload = pamp::encode(&self.sync_payload().to_value())?;
-        let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| Error::Crypto(e.to_string()))?;
-        let ct = cipher
-            .encrypt(Nonce::from_slice(&nonce), payload.as_slice())
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-        let mut blob_ct = nonce.to_vec();
-        blob_ct.extend_from_slice(&ct);
         let signer = self.identity.device_sig_secret()?;
-        let signature = pamp::crypto::device_sign(&signer, &blob_ct);
-        Ok(pamp::SyncBlob {
-            version: 1,
-            payload_ct: blob_ct,
-            signature,
-            counter: now_secs(),
-        })
+        pamp::SyncBlob::seal(&self.sync_payload(), 1, key, &signer)
+            .map_err(|e| Error::Crypto(e.to_string()))
     }
 
     /// Decrypts a sync blob.
-    pub fn apply_sync(&self, blob: &pamp::SyncBlob, key: &[u8; 32]) -> Result<pamp::SyncPayload> {
-        if blob.payload_ct.len() < 12 {
-            return Err(Error::Crypto("short sync blob".into()));
-        }
-        let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| Error::Crypto(e.to_string()))?;
-        let plain = cipher
-            .decrypt(
-                Nonce::from_slice(&blob.payload_ct[..12]),
-                &blob.payload_ct[12..],
-            )
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-        Ok(pamp::SyncPayload::from_value(&pamp::decode(&plain)?)?)
+    pub fn apply_sync(
+        &self,
+        blob: &pamp::SyncBlob,
+        key: &[u8; 32],
+        last_seen_version: Option<u64>,
+    ) -> Result<pamp::SyncPayload> {
+        let signer = self.identity.device_sig_public()?;
+        blob.open(key, &signer, last_seen_version)
+            .map_err(|e| Error::Crypto(e.to_string()))
     }
 
     /// Bearer capabilities for this client. Push is enabled.
@@ -2518,8 +2507,9 @@ impl Client {
             max_frame: 1 << 20,
             resume: true,
             push: true,
-            rekey_cadence: 100,
-            shaping_budget: 1 << 20,
+            rekey_messages: 32,
+            shaping_level: pamp::relay::shaping_level::FULL,
+            rekey_days: Some(7),
         }
     }
 
@@ -2547,7 +2537,7 @@ impl Client {
 
     /// The local sync payload, derived from the address book.
     pub fn sync_payload(&self) -> pamp::SyncPayload {
-        let conversations = self
+        let conversations: Vec<pamp::ConversationEntry> = self
             .contacts
             .values()
             .filter_map(|c| {
@@ -2565,10 +2555,24 @@ impl Client {
                 })
             })
             .collect();
+        // Each conversation carries a read watermark, 0 when nothing is
+        // read (sync.cddl's `[1* read-watermark]`; an account with no
+        // conversations cannot sync — a -01 defect, recorded in the
+        // pamp sync module's docs).
+        let watermarks = conversations
+            .iter()
+            .map(|c| pamp::ReadWatermark {
+                conversation_id: c.conversation_id,
+                counter: c.last_read,
+                at: now_secs(),
+            })
+            .collect();
         pamp::SyncPayload {
             conversations,
-            watermarks: Vec::new(),
+            watermarks,
             settings: Vec::new(),
+            contact_token_salts: Vec::new(),
+            ack_log: Vec::new(),
         }
     }
 }

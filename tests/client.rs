@@ -83,6 +83,10 @@ impl Transport for Mock {
     }
 }
 
+fn hex_id(id: &[u8; 48]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[test]
 fn roster_locator_backup_sync_and_search() {
     let base =
@@ -141,9 +145,18 @@ fn roster_locator_backup_sync_and_search() {
     restored.restore(&backup, "a strong password").unwrap();
     assert_eq!(restored.identity.account_id, alice.identity.account_id);
 
+    // sync.cddl's `[1* conversation-entry]`: an account with no
+    // conversations cannot sync, so give Alice one first.
+    alice
+        .add_contact(stillpost_client::Contact {
+            account_id: hex_id(&bob_id),
+            name: "Bob".into(),
+            verified: false,
+        })
+        .unwrap();
     let key = [9u8; 32];
     let blob = alice.sync_blob(&key).unwrap();
-    alice.apply_sync(&blob, &key).unwrap();
+    alice.apply_sync(&blob, &key, None).unwrap();
 
     let bob_kem = bob.identity.device_kem_public().unwrap();
     let psk = [0u8; 32];
