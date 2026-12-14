@@ -106,6 +106,27 @@ pub trait Transport {
         Err(Error::Transport("home-key not supported".into()))
     }
 
+    /// The hop's signed hop record (onion draft, "Choosing hops"; the
+    /// path `GET /pamp/v1/hop-record` is pinned for -01).
+    fn hop_record(&self) -> Result<Vec<u8>> {
+        Err(Error::Transport("hop-record not supported".into()))
+    }
+
+    /// Registers an onion capability's hash in hop form: no device
+    /// capability and no mailbox token, scope 3 (relay draft,
+    /// "capability-issue"; onion draft, "Capabilities and spam").
+    fn onion_capability_issue(&self, _hash: &[u8; 32], _expiry: u64) -> Result<()> {
+        Err(Error::Transport(
+            "onion capability-issue not supported".into(),
+        ))
+    }
+
+    /// Hands an encoded `onion-layer` to a hop (relay operation 12).
+    /// The hop answers the same way whatever becomes of the layer.
+    fn onion_forward(&self, _layer: &[u8]) -> Result<()> {
+        Err(Error::Transport("onion-forward not supported".into()))
+    }
+
     /// The home's latest signed canary (`signed-statement` CBOR), or
     /// `None` when it has published none (relay draft, "Canary and
     /// seizure disclosure").
@@ -216,6 +237,25 @@ impl Transport for HttpTransport {
     /// `GET /pamp/v1/home-key`.
     fn home_key(&self) -> Result<Vec<u8>> {
         self.get_raw("home-key")
+    }
+
+    fn hop_record(&self) -> Result<Vec<u8>> {
+        self.get_raw("hop-record")
+    }
+
+    fn onion_capability_issue(&self, hash: &[u8; 32], expiry: u64) -> Result<()> {
+        let body = pamp::cbor::encode(&Value::Map(vec![
+            (Value::Uint(3), Value::Uint(3)),
+            (Value::Uint(4), Value::Uint(expiry)),
+            (Value::Uint(5), Value::Bytes(hash.to_vec())),
+        ]))?;
+        self.post("capability-issue", &body, None)?;
+        Ok(())
+    }
+
+    fn onion_forward(&self, layer: &[u8]) -> Result<()> {
+        self.post("onion-forward", layer, None)?;
+        Ok(())
     }
 
     /// `GET /pamp/v1/canary`; a `not_found` answer is no canary. (The

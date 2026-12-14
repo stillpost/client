@@ -447,6 +447,39 @@ pub struct Client {
     pub canaries: BTreeMap<String, u64>,
 }
 
+/// An onion hop as a sender holds it: its address and its channel key,
+/// read from its signed hop record (onion draft, "Choosing hops").
+#[derive(Clone, Debug)]
+pub struct OnionHop {
+    pub url: String,
+    pub channel_key: pamp::crypto::KemPublicKey,
+}
+
+/// The size classes of the shaping profile, in bytes, class 0 to 6.
+const SIZE_CLASSES: [usize; 7] = [256, 1024, 4096, 16_384, 65_536, 262_144, 1_048_576];
+
+fn bstr_header(n: usize) -> usize {
+    match n {
+        0..=23 => 1,
+        24..=255 => 2,
+        256..=65_535 => 3,
+        _ => 5,
+    }
+}
+
+/// Fill length that brings an encoding of `base` bytes (with an empty
+/// fill) to `target`, or one byte short across a header boundary.
+fn fill_for(base: usize, target: usize) -> Option<usize> {
+    let room = (target + 1).checked_sub(base)?;
+    let pick = |room: usize| {
+        [1usize, 2, 3, 5]
+            .iter()
+            .filter_map(|h| room.checked_sub(*h).filter(|n| bstr_header(*n) == *h))
+            .max()
+    };
+    pick(room).or_else(|| room.checked_sub(1).and_then(pick))
+}
+
 /// What one probe of a home found (relay draft, "Probes"). Every entry
 /// in `violations` is a broken expectation the caller reports loudly
 /// and counts toward migration.
@@ -1315,6 +1348,145 @@ impl Client {
             salt: record.token_salt,
             intro_secret,
         })
+    }
+
+    /// Reads a hop's signed record and checks it: the signature under
+    /// the hop's home key, the label, and that the record names the URL
+    /// it was fetched from (onion draft, "Choosing hops"; the record's
+    /// form is pinned for -01, see the relay's `onion` module).
+    pub fn onion_hop(url: &str) -> Result<OnionHop> {
+        let t = crate::transport::HttpTransport::new(url);
+        let home = RootPublicKey::from_bytes(&t.home_key()?)?;
+        let raw = t.hop_record()?;
+        let bad = |why: &str| Error::Crypto(format!("hop record from {url}: {why}"));
+        let pamp::cbor::Value::Map(outer) = pamp::cbor::decode(&raw)? else {
+            return Err(bad("not a map"));
+        };
+        let field = |m: &[(pamp::cbor::Value, pamp::cbor::Value)], k: u64| {
+            m.iter()
+                .find(|(kk, _)| *kk == pamp::cbor::Value::Uint(k))
+                .map(|(_, v)| v.clone())
+        };
+        let record = field(&outer, 1).ok_or_else(|| bad("no record"))?;
+        let Some(pamp::cbor::Value::Bytes(sig)) = field(&outer, 2) else {
+            return Err(bad("no signature"));
+        };
+        pamp::crypto::root_verify(&home, &pamp::cbor::encode(&record)?, &sig)
+            .map_err(|_| bad("the signature does not verify under the hop's home key"))?;
+        let pamp::cbor::Value::Map(fields) = record else {
+            return Err(bad("the record is not a map"));
+        };
+        if field(&fields, 1) != Some(pamp::cbor::Value::Text("pamp/hop/1".into())) {
+            return Err(bad("wrong label"));
+        }
+        let Some(pamp::cbor::Value::Text(named)) = field(&fields, 2) else {
+            return Err(bad("no address"));
+        };
+        if named.trim_end_matches('/') != url.trim_end_matches('/') {
+            return Err(bad("it names another address"));
+        }
+        let Some(pamp::cbor::Value::Bytes(key)) = field(&fields, 3) else {
+            return Err(bad("no channel key"));
+        };
+        Ok(OnionHop {
+            url: named,
+            channel_key: pamp::crypto::KemPublicKey::from_bytes(&key)?,
+        })
+    }
+
+    /// Sends a message to `peer` through onion hops (onion draft): the
+    /// recipient home never sees this device's address. For each hop the
+    /// client registers a fresh single-use onion capability, then wraps
+    /// the ordinary deposit (with its delivery capability inside, for
+    /// the last hop to present), pads the outer layer to the smallest
+    /// size class it fits, and hands it to the first hop.
+    ///
+    /// There is no receipt: the home's acknowledgement stops at the last
+    /// hop (onion draft, "Acknowledgements"). The message is recorded as
+    /// sent; delivery shows only as the peer's own receipt or reply, and
+    /// a caller that sees neither sends again on fresh hops. The second
+    /// home is not used on this path. Capabilities are registered
+    /// directly with each hop; the draft's advice to obtain them through
+    /// another hop is the caller's to follow by its choice of transport.
+    pub fn send_onion(
+        &mut self,
+        peer: &AccountId,
+        text: &str,
+        hops: &[OnionHop],
+        capability: &[u8; 32],
+    ) -> Result<()> {
+        if hops.is_empty() {
+            return Err(Error::Pamp("onion: at least one hop".into()));
+        }
+        // The mailbox token derives from the home id, so the home must
+        // already be pinned: pinning it here would mean contacting it
+        // directly, from this address, which the onion exists to avoid.
+        if self.pinned_home_key.is_none() {
+            return Err(Error::NotFound(
+                "onion: the recipient home is not pinned yet; pin it on an ordinary path first"
+                    .into(),
+            ));
+        }
+        let content = pamp::Content {
+            content_type: 1,
+            payload: text.as_bytes().to_vec(),
+            ttl_seconds: 0,
+            thread_id: 0,
+            parent_id: 0,
+            parent_author: None,
+        };
+        self.seal_content(peer, content)?;
+        let item = self
+            .outbox
+            .last()
+            .cloned()
+            .ok_or_else(|| Error::NotFound("outbox".into()))?;
+        let mut req = self.deposit_request(&item)?;
+        req.capability = Some(*capability);
+        // One single-use capability per hop, an hour to live.
+        let expiry = now_secs() + 3600;
+        let mut chain = Vec::with_capacity(hops.len());
+        for (i, hop) in hops.iter().enumerate() {
+            let mut cap = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut cap);
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&Sha512::digest(cap)[..32]);
+            crate::transport::HttpTransport::new(hop.url.clone())
+                .onion_capability_issue(&hash, expiry)?;
+            let next = match hops.get(i + 1) {
+                Some(h) => h.url.clone(),
+                None => self.config.relay.clone(),
+            };
+            chain.push(pamp::onion::Hop {
+                channel_key: hop.channel_key.clone(),
+                capability: cap,
+                next: next.into_bytes(),
+            });
+        }
+        let mut onion = pamp::onion::build(&chain, &req, Vec::new())?;
+        let base = pamp::cbor::encode(&onion.to_value())?.len();
+        let class = SIZE_CLASSES
+            .iter()
+            .copied()
+            .find(|c| *c >= base)
+            .ok_or_else(|| Error::Pamp("onion: the message does not fit class 6".into()))?;
+        let n = fill_for(base, class).ok_or_else(|| Error::Pamp("onion: padding".into()))?;
+        let mut fill = vec![0u8; n];
+        rand::rngs::OsRng.fill_bytes(&mut fill);
+        onion.fill = fill;
+        let bytes = pamp::cbor::encode(&onion.to_value())?;
+        crate::transport::HttpTransport::new(hops[0].url.clone()).onion_forward(&bytes)?;
+        self.outbox.pop();
+        self.messages.push(StoredMessage {
+            peer: hex_encode(peer),
+            direction: "out".into(),
+            content_type: 1,
+            payload_hex: hex_encode(text.as_bytes()),
+            at: now_secs(),
+            parent_id: 0,
+        });
+        self.save()?;
+        Ok(())
     }
 
     /// Probes a home (relay draft, "Probes"): a deposit under a bogus
