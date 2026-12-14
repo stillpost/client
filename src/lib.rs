@@ -16,7 +16,8 @@ pub mod sframe;
 pub mod transport;
 
 pub use client::{
-    Client, Config, Contact, HomeHealth, Identity, Lookup, RootAuthority, Session, ack_input,
+    Client, Config, Contact, HomeHealth, Identity, Lookup, ProbeReport, RootAuthority, Session,
+    ack_input,
 };
 pub use transport::{DepositAck, FetchResponse, FetchedEnvelope, HttpTransport, Transport};
 

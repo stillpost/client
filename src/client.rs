@@ -447,6 +447,20 @@ pub struct Client {
     pub canaries: BTreeMap<String, u64>,
 }
 
+/// What one probe of a home found (relay draft, "Probes"). Every entry
+/// in `violations` is a broken expectation the caller reports loudly
+/// and counts toward migration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbeReport {
+    pub violations: Vec<String>,
+}
+
+impl ProbeReport {
+    pub fn is_clean(&self) -> bool {
+        self.violations.is_empty()
+    }
+}
+
 /// What a home's canary and disclosures say (relay draft, "Canary and
 /// seizure disclosure").
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1301,6 +1315,69 @@ impl Client {
             salt: record.token_salt,
             intro_secret,
         })
+    }
+
+    /// Probes a home (relay draft, "Probes"): a deposit under a bogus
+    /// capability must be refused, and this account's own locator record
+    /// must come back from the log with a proof that verifies against
+    /// the pinned tree head and equal to the record this client
+    /// published. Both are ordinary requests, so the home cannot tell a
+    /// probe from traffic. The draft's third probe, a deposit to a
+    /// second device with the ack checked, is what every send already
+    /// does: each ack is verified on arrival.
+    ///
+    /// A transport failure (the home unreachable) is an `Err`; a home
+    /// that answers wrongly is a violation in the report.
+    pub fn probe(&mut self, transport: &dyn Transport) -> Result<ProbeReport> {
+        let mut report = ProbeReport::default();
+        // 1. A bogus capability on a mailbox that exists.
+        let token = self.intro_mailbox_token()?;
+        let mut bogus = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bogus);
+        let mut body = vec![0u8; 200];
+        rand::rngs::OsRng.fill_bytes(&mut body);
+        let env = Envelope {
+            mailbox_token: token,
+            size_class: 0,
+            time_class: 0,
+            body,
+        };
+        let req = DepositRequest {
+            mailbox_token: token,
+            capability: None,
+            envelope: env,
+        };
+        match transport.deposit(&req, &bogus) {
+            Ok(_) => report
+                .violations
+                .push("the home accepted a deposit under a bogus capability".into()),
+            Err(Error::Transport(e)) if e.starts_with("relay:") => {}
+            Err(e) => return Err(e),
+        }
+        // 2. This account's own record, through the log.
+        match self.lookup(&self.contact_code()?, transport) {
+            Ok(found) => {
+                // The log carries the real KT proof where the published
+                // record held the placeholder; every signed field must
+                // match.
+                let mut served = found.record;
+                let mine = self.my_locator_record()?;
+                served.kt_proof = mine.kt_proof.clone();
+                if served != mine {
+                    report.violations.push(
+                        "the log serves a locator record for this account that it did not publish"
+                            .into(),
+                    );
+                }
+            }
+            Err(Error::Transport(e)) if !e.starts_with("relay:") => {
+                return Err(Error::Transport(e));
+            }
+            Err(e) => report.violations.push(format!(
+                "the log check of this account's record failed: {e}"
+            )),
+        }
+        Ok(report)
     }
 
     /// The intro mailbox token this account publishes in its locator
