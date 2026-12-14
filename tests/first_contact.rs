@@ -29,7 +29,11 @@ fn temp_client(
         std::env::temp_dir().join(format!("pamp-first-contact-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (authority, _phrase) = stillpost_client::RootAuthority::generate().unwrap();
-    let client = Client::join(Config::new(url, base.join("store"), name), &authority).unwrap();
+    let client = Client::join(
+        Config::new(base.join("store"), name).with_home(url),
+        &authority,
+    )
+    .unwrap();
     (client, authority, base)
 }
 

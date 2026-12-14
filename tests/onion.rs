@@ -24,8 +24,9 @@ async fn a_message_through_two_hops_arrives() {
     let hop1 = spawn_relay(0x22).await;
     let hop2 = spawn_relay(0x33).await;
     let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (mut alice, _) = Client::setup(Config::new(&home, dir_a.path(), "alice")).unwrap();
-    let (mut bob, _) = Client::setup(Config::new(&home, dir_b.path(), "bob")).unwrap();
+    let (mut alice, _) =
+        Client::setup(Config::new(dir_a.path(), "alice").with_home(&home)).unwrap();
+    let (mut bob, _) = Client::setup(Config::new(dir_b.path(), "bob").with_home(&home)).unwrap();
     let (alice_id, bob_id) = (alice.account_id().unwrap(), bob.account_id().unwrap());
     let (intro, psk) = ([7u8; 64], [0u8; 32]);
     alice.open_session(&bob_id, &intro, &psk).unwrap();

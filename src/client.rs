@@ -74,12 +74,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Client configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
-    /// Relay base URL, for example `https://relay.example`.
-    pub relay: String,
-    /// The second home's base URL. The relay draft requires two homes:
-    /// a sender deposits to both and a recipient pulls from both, so a
-    /// home failure costs latency, not messages.
-    pub second_relay: Option<String>,
+    /// Homes to seed a new account with, in order. An account starts
+    /// with whatever homes its user gives it, none by default; after
+    /// setup the account's own list (`Client::homes`) is what counts,
+    /// and it lives in the store.
+    pub homes: Vec<String>,
     /// Directory for the client store.
     pub storage: PathBuf,
     /// Human-readable name for this device.
@@ -87,23 +86,22 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn new(
-        relay: impl Into<String>,
-        storage: impl Into<PathBuf>,
-        device_name: impl Into<String>,
-    ) -> Self {
+    /// A configuration with no homes: nothing is assumed about where an
+    /// account lives.
+    pub fn new(storage: impl Into<PathBuf>, device_name: impl Into<String>) -> Self {
         Config {
-            relay: relay.into(),
-            second_relay: None,
+            homes: Vec::new(),
             storage: storage.into(),
             device_name: device_name.into(),
         }
     }
 
-    /// Sets the second home's base URL (relay draft, "Homes, two of
-    /// them"). Without it the client is single-home.
-    pub fn with_second_relay(mut self, url: impl Into<String>) -> Self {
-        self.second_relay = Some(url.into().trim_end_matches('/').to_string());
+    /// Seeds a home for a new account. Repeat for more.
+    pub fn with_home(mut self, url: impl Into<String>) -> Self {
+        let url = url.into().trim_end_matches('/').to_string();
+        if !self.homes.contains(&url) {
+            self.homes.push(url);
+        }
         self
     }
 }
@@ -413,6 +411,10 @@ struct State {
     /// module).
     #[serde(default)]
     room_states: BTreeMap<String, String>,
+    /// The account's homes, in the order the user set them. Empty is a
+    /// valid account: it reaches nobody until a home is added.
+    #[serde(default)]
+    homes: Vec<String>,
 }
 
 /// A locator record found through the transparency log, verified, and
@@ -451,6 +453,9 @@ pub struct Client {
     pub canaries: BTreeMap<String, u64>,
     /// Room states by room id hex (room module).
     pub room_states: BTreeMap<String, String>,
+    /// The account's homes, in the user's order (`homes`, `add_home`,
+    /// `remove_home`).
+    homes: Vec<String>,
 }
 
 /// An onion hop as a sender holds it: its address and its channel key,
@@ -525,6 +530,7 @@ impl Client {
 
     /// Enrols this device under an existing root authority.
     pub fn join(config: Config, authority: &RootAuthority) -> Result<Self> {
+        let homes = config.homes.clone();
         let client = Client {
             identity: Identity::enroll(&config.device_name, &authority.public())?,
             config,
@@ -542,6 +548,7 @@ impl Client {
             kt_heads: BTreeMap::new(),
             canaries: BTreeMap::new(),
             room_states: BTreeMap::new(),
+            homes,
         };
         client.save()?;
         Ok(client)
@@ -577,6 +584,7 @@ impl Client {
             kt_heads: state.kt_heads,
             canaries: state.canaries,
             room_states: state.room_states,
+            homes: state.homes,
         };
         if !client.identity.has_keys() {
             return Err(Error::Crypto(
@@ -615,6 +623,7 @@ impl Client {
             kt_heads: self.kt_heads.clone(),
             canaries: self.canaries.clone(),
             room_states: self.room_states.clone(),
+            homes: self.homes.clone(),
         }
     }
 
@@ -1047,12 +1056,54 @@ impl Client {
         })
     }
 
-    /// A transport for the second home, when one is configured.
+    /// A transport for the second home, when the account has one.
     fn second_transport(&self) -> Option<crate::transport::HttpTransport> {
-        self.config
-            .second_relay
-            .as_ref()
+        self.homes
+            .get(1)
             .map(|url| crate::transport::HttpTransport::new(url.clone()))
+    }
+
+    /// The account's homes, in the user's order. The first two carry the
+    /// relay draft's two-home fan-out ("Homes, two of them"); further
+    /// homes are kept for the user to promote.
+    pub fn homes(&self) -> &[String] {
+        &self.homes
+    }
+
+    /// The first home, if the account has any.
+    pub fn primary_home(&self) -> Option<&str> {
+        self.homes.first().map(String::as_str)
+    }
+
+    /// Adds a home at the end of the list (no effect if present).
+    pub fn add_home(&mut self, url: &str) -> Result<()> {
+        let url = url.trim_end_matches('/').to_string();
+        if url.is_empty() {
+            return Err(Error::NotFound("a home needs a URL".into()));
+        }
+        if !self.homes.contains(&url) {
+            self.homes.push(url);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Removes a home. Its pinned key goes with it when it was the first
+    /// or second home, so a later home in that place is pinned afresh.
+    pub fn remove_home(&mut self, url: &str) -> Result<()> {
+        let url = url.trim_end_matches('/');
+        if let Some(i) = self.homes.iter().position(|h| h == url) {
+            self.homes.remove(i);
+            match i {
+                0 => {
+                    self.pinned_home_key = self.second_home_key.take();
+                }
+                1 => self.second_home_key = None,
+                _ => {}
+            }
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Pins the second home's key on first use, mirroring the first
@@ -1464,7 +1515,10 @@ impl Client {
                 .onion_capability_issue(&hash, expiry)?;
             let next = match hops.get(i + 1) {
                 Some(h) => h.url.clone(),
-                None => self.config.relay.clone(),
+                None => self
+                    .primary_home()
+                    .ok_or_else(|| Error::NotFound("onion: this account has no home".into()))?
+                    .to_string(),
             };
             chain.push(pamp::onion::Hop {
                 channel_key: hop.channel_key.clone(),
@@ -2762,6 +2816,23 @@ impl Client {
         self.locator_homes(authority, version, vec![home_a, home_b], None)
     }
 
+    /// Builds and stores this account's locator record naming every home
+    /// in `homes`, in order (locator draft: a record lists the account's
+    /// homes; the relay draft's two-home fan-out uses the first two).
+    pub fn locator_with_homes(
+        &mut self,
+        authority: &RootAuthority,
+        version: u64,
+        homes: Vec<pamp::HomeEntry>,
+    ) -> Result<pamp::LocatorRecord> {
+        if homes.is_empty() {
+            return Err(Error::NotFound(
+                "a locator record names at least one home".into(),
+            ));
+        }
+        self.locator_homes(authority, version, homes, None)
+    }
+
     fn locator_homes(
         &mut self,
         authority: &RootAuthority,
@@ -3083,8 +3154,8 @@ mod tests {
     fn seal_and_open() {
         let base =
             std::env::temp_dir().join(format!("stillpost-client-test-{}", std::process::id()));
-        let cfg_a = Config::new("http://127.0.0.1", base.join("a"), "a");
-        let cfg_b = Config::new("http://127.0.0.1", base.join("b"), "b");
+        let cfg_a = Config::new(base.join("a"), "a").with_home("http://127.0.0.1");
+        let cfg_b = Config::new(base.join("b"), "b").with_home("http://127.0.0.1");
         let (mut a, _phrase_a) = Client::setup(cfg_a).unwrap();
         let (mut b, _phrase_b) = Client::setup(cfg_b).unwrap();
         let a_id = a.identity.account_bytes().unwrap();
@@ -3128,9 +3199,9 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("stillpost-client-ratchet-{}", std::process::id()));
         let (mut a, _) =
-            Client::setup(Config::new("http://127.0.0.1", base.join("a"), "a")).unwrap();
+            Client::setup(Config::new(base.join("a"), "a").with_home("http://127.0.0.1")).unwrap();
         let (mut b, _) =
-            Client::setup(Config::new("http://127.0.0.1", base.join("b"), "b")).unwrap();
+            Client::setup(Config::new(base.join("b"), "b").with_home("http://127.0.0.1")).unwrap();
         let a_id = a.identity.account_bytes().unwrap();
         let b_id = b.identity.account_bytes().unwrap();
         let kem = b.identity.device_kem_public().unwrap();

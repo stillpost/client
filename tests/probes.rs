@@ -67,7 +67,8 @@ async fn an_honest_home_passes_and_a_careless_one_is_caught() {
     let transport = HttpTransport::new(&url);
     let dir = tempfile::tempdir().unwrap();
     let (authority, _phrase) = stillpost_client::RootAuthority::generate().unwrap();
-    let mut client = Client::join(Config::new(&url, dir.path(), "probe"), &authority).unwrap();
+    let mut client =
+        Client::join(Config::new(dir.path(), "probe").with_home(&url), &authority).unwrap();
     let home_pk = transport.home_key().unwrap();
     let mut home_id = [0u8; 32];
     home_id.copy_from_slice(&Sha512::digest(&home_pk)[..32]);
@@ -99,7 +100,11 @@ async fn an_unreachable_home_is_an_error_not_a_violation() {
     let transport = HttpTransport::new(&url);
     let dir = tempfile::tempdir().unwrap();
     let (authority, _phrase) = stillpost_client::RootAuthority::generate().unwrap();
-    let mut client = Client::join(Config::new(&url, dir.path(), "probe2"), &authority).unwrap();
+    let mut client = Client::join(
+        Config::new(dir.path(), "probe2").with_home(&url),
+        &authority,
+    )
+    .unwrap();
     let home_pk = transport.home_key().unwrap();
     let mut home_id = [0u8; 32];
     home_id.copy_from_slice(&Sha512::digest(&home_pk)[..32]);

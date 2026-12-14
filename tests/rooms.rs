@@ -17,7 +17,9 @@ async fn spawn_relay() -> String {
 }
 
 fn client(url: &str, dir: &tempfile::TempDir, name: &str) -> Client {
-    Client::setup(Config::new(url, dir.path(), name)).unwrap().0
+    Client::setup(Config::new(dir.path(), name).with_home(url))
+        .unwrap()
+        .0
 }
 
 /// A 1:1 session from `a` to `b` in both directions, each side holding

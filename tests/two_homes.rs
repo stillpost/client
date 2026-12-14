@@ -29,7 +29,9 @@ fn temp_client(
     let _ = std::fs::remove_dir_all(&base);
     let (authority, _phrase) = stillpost_client::RootAuthority::generate().unwrap();
     let client = Client::join(
-        Config::new(url_a, base.join("store"), name).with_second_relay(url_b),
+        Config::new(base.join("store"), name)
+            .with_home(url_a)
+            .with_home(url_b),
         &authority,
     )
     .unwrap();

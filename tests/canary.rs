@@ -25,7 +25,8 @@ async fn start(relay: stillpost_relay::Relay) -> String {
 }
 
 fn client_pinned_to(url: &str, dir: &tempfile::TempDir) -> Client {
-    let (mut client, _phrase) = Client::setup(Config::new(url, dir.path(), "canary")).unwrap();
+    let (mut client, _phrase) =
+        Client::setup(Config::new(dir.path(), "canary").with_home(url)).unwrap();
     let pk = HttpTransport::new(url).home_key().unwrap();
     client.pinned_home_key = Some(hex::encode(pk));
     client

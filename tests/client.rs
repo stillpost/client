@@ -92,9 +92,9 @@ fn roster_locator_backup_sync_and_search() {
     let base =
         std::env::temp_dir().join(format!("stillpost-client-features-{}", std::process::id()));
     let (mut alice, alice_phrase) =
-        Client::setup(Config::new("http://relay", base.join("alice"), "alice")).unwrap();
+        Client::setup(Config::new(base.join("alice"), "alice").with_home("http://relay")).unwrap();
     let (mut bob, _bob_phrase) =
-        Client::setup(Config::new("http://relay", base.join("bob"), "bob")).unwrap();
+        Client::setup(Config::new(base.join("bob"), "bob").with_home("http://relay")).unwrap();
     let alice_id = alice.account_id().unwrap();
     let bob_id = bob.account_id().unwrap();
     let authority = stillpost_client::RootAuthority::from_phrase(&alice_phrase).unwrap();
@@ -141,7 +141,7 @@ fn roster_locator_backup_sync_and_search() {
 
     let backup = alice.backup("a strong password").unwrap();
     let (mut restored, _phrase) =
-        Client::setup(Config::new("http://relay", base.join("restored"), "r")).unwrap();
+        Client::setup(Config::new(base.join("restored"), "r").with_home("http://relay")).unwrap();
     restored.restore(&backup, "a strong password").unwrap();
     assert_eq!(restored.identity.account_id, alice.identity.account_id);
 
@@ -176,9 +176,9 @@ fn roster_locator_backup_sync_and_search() {
 fn send_and_receive_over_a_relay() {
     let base = std::env::temp_dir().join(format!("stillpost-client-send-{}", std::process::id()));
     let (mut alice, _phrase_a) =
-        Client::setup(Config::new("http://relay", base.join("alice"), "alice")).unwrap();
+        Client::setup(Config::new(base.join("alice"), "alice").with_home("http://relay")).unwrap();
     let (mut bob, _phrase_b) =
-        Client::setup(Config::new("http://relay", base.join("bob"), "bob")).unwrap();
+        Client::setup(Config::new(base.join("bob"), "bob").with_home("http://relay")).unwrap();
     let alice_id = alice.account_id().unwrap();
     let bob_id = bob.account_id().unwrap();
     let intro = [7u8; 64];
@@ -207,7 +207,7 @@ fn send_and_receive_over_a_relay() {
 fn root_key_is_not_stored_on_devices() {
     let base = std::env::temp_dir().join(format!("stillpost-client-root-{}", std::process::id()));
     let dir = base.join("alice");
-    let cfg = Config::new("http://relay", &dir, "alice");
+    let cfg = Config::new(&dir, "alice").with_home("http://relay");
     let (alice, phrase) = Client::setup(cfg.clone()).unwrap();
     let raw = std::fs::read_to_string(dir.join("client.json")).unwrap();
     assert!(!raw.contains("root_seed"));
@@ -216,7 +216,7 @@ fn root_key_is_not_stored_on_devices() {
 
     let authority = stillpost_client::RootAuthority::from_phrase(&phrase).unwrap();
     let bob = Client::join(
-        Config::new("http://relay", base.join("bob"), "bob"),
+        Config::new(base.join("bob"), "bob").with_home("http://relay"),
         &authority,
     )
     .unwrap();
@@ -224,7 +224,7 @@ fn root_key_is_not_stored_on_devices() {
     assert_ne!(bob.identity.device_id, alice.identity.device_id);
 
     let (carol, _authority) = Client::recover(
-        Config::new("http://relay", base.join("carol"), "carol"),
+        Config::new(base.join("carol"), "carol").with_home("http://relay"),
         &phrase,
     )
     .unwrap();
@@ -236,6 +236,6 @@ fn root_key_is_not_stored_on_devices() {
         loaded.identity.root_public().unwrap().to_bytes(),
         authority.public().to_bytes()
     );
-    assert!(Client::open(Config::new("http://relay", base.join("nobody"), "n")).is_err());
+    assert!(Client::open(Config::new(base.join("nobody"), "n").with_home("http://relay")).is_err());
     let _ = std::fs::remove_dir_all(base);
 }
