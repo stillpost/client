@@ -291,6 +291,8 @@ impl Client {
             status: pamp::identity::device_status::ACTIVE,
         };
         self.add_own_device(entry)?;
+        self.own_device_caps
+            .insert(hex::encode(device_id), hex::encode(dev_hash));
         // The new roster, in a new record over the same homes.
         let current = self.my_locator_record()?;
         // Root-signed when the root authority is at hand; otherwise this

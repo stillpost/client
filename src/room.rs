@@ -833,7 +833,8 @@ impl RoomState {
             .map_err(|_| Error::Crypto("room: the DS acknowledgement does not verify".into()))
     }
 
-    fn deposit(&self, b: &RoomBox, body: Vec<u8>) -> Result<()> {
+    /// Deposits at the DS and returns the receipted sequence.
+    fn deposit(&self, b: &RoomBox, body: Vec<u8>) -> Result<u64> {
         let req = pamp::DepositRequest {
             mailbox_token: b.token,
             capability: None,
@@ -845,7 +846,8 @@ impl RoomState {
             },
         };
         let ack = self.ds().deposit(&req, &b.deposit)?;
-        self.verify_ack(&ack, &req)
+        self.verify_ack(&ack, &req)?;
+        Ok(ack.seq)
     }
 
     fn seal_message(
@@ -857,41 +859,72 @@ impl RoomState {
     ) -> Result<Vec<u8>> {
         let keys = self.keys()?;
         let epoch = self.me.epoch;
-        let plain = encode(&Value::Map(vec![
-            (Value::Uint(1), Value::Bytes(sender.to_vec())),
-            (Value::Uint(2), content.to_value()),
-            // The sender's leaf: an account has a leaf per device, and
-            // bounded keys and signers are per leaf (pinned for -01).
-            (Value::Uint(3), Value::Uint(self.me.leaf)),
-        ]))?;
         let mut nonce = [0u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let cipher = Aes256Gcm::new_from_slice(&keys.aead).map_err(|e| err(e.to_string()))?;
-        let ct = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &plain,
-                    aad: &app_aad(epoch),
-                },
-            )
-            .map_err(|_| err("room: encryption failed"))?;
-        let tag = match bounded {
-            Some(k) => bounded_tag(k, epoch, &nonce, &ct),
-            None => app_tag(&keys, epoch, &nonce, &ct),
+        // The room message for a given fill length (field 4 of the
+        // plaintext, inside the AEAD); padded to its bucket like every
+        // envelope (shaping draft).
+        let build = |n: usize| -> Result<Vec<u8>> {
+            let mut fields = vec![
+                (Value::Uint(1), Value::Bytes(sender.to_vec())),
+                (Value::Uint(2), content.to_value()),
+                // The sender's leaf: an account has a leaf per device,
+                // and bounded keys and signers are per leaf (pinned for
+                // -01).
+                (Value::Uint(3), Value::Uint(self.me.leaf)),
+            ];
+            if n > 0 {
+                fields.push((Value::Uint(4), Value::Bytes(vec![0u8; n])));
+            }
+            let plain = encode(&Value::Map(fields))?;
+            let cipher = Aes256Gcm::new_from_slice(&keys.aead).map_err(|e| err(e.to_string()))?;
+            let ct = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &plain,
+                        aad: &app_aad(epoch),
+                    },
+                )
+                .map_err(|_| err("room: encryption failed"))?;
+            let tag = match bounded {
+                Some(k) => bounded_tag(k, epoch, &nonce, &ct),
+                None => app_tag(&keys, epoch, &nonce, &ct),
+            };
+            let mut m = vec![
+                (Value::Uint(1), Value::Uint(epoch)),
+                (Value::Uint(2), Value::Bytes(nonce.to_vec())),
+                (Value::Uint(3), Value::Bytes(ct.clone())),
+                (Value::Uint(4), Value::Bytes(tag.to_vec())),
+            ];
+            // The signed profile: a device signature, field 5 (pinned
+            // for -01), beside the collective tag that keeps outsiders
+            // out. Its length is fixed, so a placeholder sizes the fill
+            // and only the final build signs.
+            if signer.is_some() {
+                m.push((
+                    Value::Uint(5),
+                    Value::Bytes(vec![0u8; pamp::crypto::HYBRID_SIG_SIZE]),
+                ));
+            }
+            Ok(encode(&Value::Map(m))?)
         };
-        let mut m = vec![
-            (Value::Uint(1), Value::Uint(epoch)),
-            (Value::Uint(2), Value::Bytes(nonce.to_vec())),
-            (Value::Uint(3), Value::Bytes(ct.clone())),
-            (Value::Uint(4), Value::Bytes(tag.to_vec())),
-        ];
-        // The signed profile: a device signature, field 5 (pinned for
-        // -01), beside the collective tag that keeps outsiders out.
-        if let Some(sk) = signer {
-            let sig = pamp::crypto::device_sign(sk, &signed_input(epoch, &nonce, &ct));
-            m.push((Value::Uint(5), Value::Bytes(sig)));
-        }
+        let padded = crate::client::pad_to_bucket(0, build)?;
+        let Some(sk) = signer else {
+            return Ok(padded);
+        };
+        // Replace the placeholder with the real signature over the final
+        // ciphertext (same length, so the bucket holds).
+        let v = decode(&padded)?;
+        let Value::Map(mut m) = v else {
+            return Err(err("room: a room message is a map"));
+        };
+        let ct = match &m[2].1 {
+            Value::Bytes(b) => b.clone(),
+            _ => return Err(err("room: a room message ciphertext is bytes")),
+        };
+        let sig = pamp::crypto::device_sign(sk, &signed_input(epoch, &nonce, &ct));
+        m[4].1 = Value::Bytes(sig);
         Ok(encode(&Value::Map(m))?)
     }
 }
@@ -967,6 +1000,7 @@ fn open_message(keys: &EpochKeys, epoch: u64, body: &[u8]) -> Option<Opened> {
     let sender = pr.bytes(1).ok()?.to_vec();
     let content = pamp::Content::from_value(pr.req(2).ok()?).ok()?;
     let leaf = pr.opt_uint(3).ok()?;
+    let _fill = pr.opt_bytes(4).ok()?;
     pr.finish().ok()?;
     Some(Opened {
         msg: RoomMessage { sender, content },
@@ -1598,6 +1632,26 @@ impl Client {
         }
     }
 
+    /// Removes one device's leaf from a room (its account's other
+    /// devices stay): used when the device leaves its account.
+    pub fn room_remove_device(&mut self, room_id: &[u8; 32], device: &[u8; 16]) -> Result<()> {
+        self.room_receive(room_id)?;
+        let state = self.room_state(room_id)?;
+        let leaves: Vec<u64> = state
+            .devices
+            .iter()
+            .filter(|(_, d)| *d == device)
+            .map(|(l, _)| *l)
+            .collect();
+        if leaves.is_empty() {
+            return Ok(());
+        }
+        match self.room_commit(room_id, Vec::new(), leaves)? {
+            Some(_) => Ok(()),
+            None => Err(err("room: another commit won this epoch; remove again")),
+        }
+    }
+
     /// Commits the current epoch with roster changes, posts it to the
     /// commit log, and adopts it if it is the lowest valid entry. Returns
     /// the item and the tree it was built on when it won, `None` when
@@ -1698,7 +1752,24 @@ impl Client {
                 &item.signed_input()?,
             ));
         }
-        state.deposit(&log_box(&keys, &home), item.encode(&keys.room_mac)?)?;
+        let body = item.encode(&keys.room_mac)?;
+        let seq = state.deposit(&log_box(&keys, &home), body.clone())?;
+        // The DS signed a receipt for this commit at `seq`; a log that
+        // shows another commit there is equivocation evidence (rooms
+        // draft, "Consistency": a member that holds both MUST refuse the
+        // DS loudly and start the takeover procedure).
+        if !log_agrees(&state, seq, &body)? {
+            self.notices.push(format!(
+                "room {}: the DS equivocated (its signed receipt and its log disagree); refused, taking over",
+                hex::encode(&room_id[..8])
+            ));
+            if takeover.is_none() {
+                let _ = self.room_takeover(room_id);
+            }
+            return Err(err(
+                "room: the DS equivocated (its receipt and its log disagree); takeover started",
+            ));
+        }
         let winner = next_commit(&state)?;
         let mine = winner
             .as_ref()
@@ -1811,6 +1882,27 @@ fn read_mailbox(state: &mut RoomState) -> Result<Vec<RoomMessage>> {
 /// the epoch's commit log that parses, authenticates under the epoch
 /// MAC (the item tag and the commit's own) and names the next epoch.
 /// Entries are not acknowledged.
+/// Whether the DS's commit log holds `body` at `seq`, as its receipt
+/// says. An entry missing there is not evidence (retention may have
+/// cleared it); a different entry is.
+fn log_agrees(state: &RoomState, seq: u64, body: &[u8]) -> Result<bool> {
+    let keys = state.keys()?;
+    let b = log_box(&keys, &state.home_id());
+    let resp = state.ds().fetch(
+        &pamp::FetchRequest {
+            mailbox_token: b.token,
+            capability: None,
+            from_counter: 0,
+        },
+        &b.read,
+    )?;
+    Ok(resp
+        .envelopes
+        .iter()
+        .find(|f| f.seq == seq)
+        .is_none_or(|f| f.envelope.body == body))
+}
+
 fn next_commit(state: &RoomState) -> Result<Option<LogItem>> {
     let keys = state.keys()?;
     let b = log_box(&keys, &state.home_id());

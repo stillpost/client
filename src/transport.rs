@@ -177,10 +177,14 @@ impl HttpTransport {
                 &format!("PAMP {}", URL_SAFE_NO_PAD.encode(cap)),
             );
         }
+        self.check_backoff()?;
         let resp = req.send_bytes(body);
         let resp = match resp {
             Ok(resp) => resp,
-            Err(ureq::Error::Status(_, resp)) => return Err(relay_error(resp)),
+            Err(ureq::Error::Status(_, resp)) => {
+                self.note_status(&resp);
+                return Err(relay_error(resp));
+            }
             Err(e) => return Err(Error::Transport(e.to_string())),
         };
         let mut out = Vec::new();
@@ -190,15 +194,65 @@ impl HttpTransport {
 
     fn get_raw(&self, path: &str) -> Result<Vec<u8>> {
         let url = format!("{}/pamp/v1/{}", self.base, path);
+        self.check_backoff()?;
         let resp = self.agent.get(&url).call();
         let resp = match resp {
             Ok(resp) => resp,
-            Err(ureq::Error::Status(_, resp)) => return Err(relay_error(resp)),
+            Err(ureq::Error::Status(_, resp)) => {
+                self.note_status(&resp);
+                return Err(relay_error(resp));
+            }
             Err(e) => return Err(Error::Transport(e.to_string())),
         };
         let mut out = Vec::new();
         resp.into_reader().read_to_end(&mut out)?;
         Ok(out)
+    }
+}
+
+/// When each home (by base URL) may be asked again after a 429: every
+/// transport to that home shares it, however many are made (https draft,
+/// "Rate limits": a client MUST NOT retry a 429 faster than the
+/// `Retry-After` value).
+fn backoff() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static B: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+impl HttpTransport {
+    /// Refuses to send while a 429's `Retry-After` is still running.
+    fn check_backoff(&self) -> Result<()> {
+        let mut b = backoff().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(until) = b.get(&self.base).copied() {
+            let now = std::time::Instant::now();
+            if now < until {
+                return Err(Error::Transport(format!(
+                    "relay: rate limited; retry after {} s",
+                    (until - now).as_secs() + 1
+                )));
+            }
+            b.remove(&self.base);
+        }
+        Ok(())
+    }
+
+    /// Records a 429's `Retry-After` (seconds; absent or unreadable means
+    /// 1 s, the shortest honest wait).
+    fn note_status(&self, resp: &ureq::Response) {
+        if resp.status() != 429 {
+            return;
+        }
+        let secs = resp
+            .header("Retry-After")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1)
+            .max(1);
+        backoff().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            self.base.clone(),
+            std::time::Instant::now() + std::time::Duration::from_secs(secs),
+        );
     }
 }
 
@@ -262,6 +316,7 @@ impl Transport for HttpTransport {
     /// relay draft names no path; this one is pinned for -01.)
     fn canary(&self) -> Result<Option<Vec<u8>>> {
         let url = format!("{}/pamp/v1/canary", self.base);
+        self.check_backoff()?;
         match self.agent.get(&url).call() {
             Ok(resp) => {
                 let mut out = Vec::new();
@@ -269,7 +324,10 @@ impl Transport for HttpTransport {
                 Ok(Some(out))
             }
             Err(ureq::Error::Status(404, _)) => Ok(None),
-            Err(ureq::Error::Status(_, resp)) => Err(relay_error(resp)),
+            Err(ureq::Error::Status(_, resp)) => {
+                self.note_status(&resp);
+                Err(relay_error(resp))
+            }
             Err(e) => Err(Error::Transport(e.to_string())),
         }
     }
@@ -278,6 +336,7 @@ impl Transport for HttpTransport {
     /// home that does not serve the path has disclosed nothing.
     fn disclosures(&self) -> Result<Vec<Vec<u8>>> {
         let url = format!("{}/pamp/v1/disclosures", self.base);
+        self.check_backoff()?;
         let raw = match self.agent.get(&url).call() {
             Ok(resp) => {
                 let mut out = Vec::new();
@@ -285,7 +344,10 @@ impl Transport for HttpTransport {
                 out
             }
             Err(ureq::Error::Status(404, _)) => return Ok(Vec::new()),
-            Err(ureq::Error::Status(_, resp)) => return Err(relay_error(resp)),
+            Err(ureq::Error::Status(_, resp)) => {
+                self.note_status(&resp);
+                return Err(relay_error(resp));
+            }
             Err(e) => return Err(Error::Transport(e.to_string())),
         };
         match decode(&raw)? {

@@ -4,6 +4,9 @@
 //! under the attachment content key, with the chunk index in the nonce.
 //! The manifest is a [`pamp::Attachment`] and carries the content key and
 //! one [`pamp::ChunkRef`] per chunk.
+//!
+//! Sealing strips metadata first (content draft, "Media hygiene"; see
+//! [`crate::hygiene`]): a type this client cannot clean is refused.
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -22,6 +25,8 @@ pub struct SealedAttachment {
 
 /// Seals `data` under `content_key`.
 pub fn seal(data: &[u8], mime: &str, content_key: [u8; 32]) -> Result<SealedAttachment> {
+    let clean = crate::hygiene::strip(mime, data)?;
+    let data = clean.as_slice();
     let cipher =
         Aes256Gcm::new_from_slice(&content_key).map_err(|e| Error::Crypto(e.to_string()))?;
     let mut chunks = Vec::new();
@@ -72,6 +77,13 @@ pub fn open(att: &Attachment, chunks: &[Vec<u8>]) -> Result<Vec<u8>> {
         return Err(Error::Crypto("attachment: size".into()));
     }
     Ok(out)
+}
+
+/// The receiver's check after opening (content draft, "Media hygiene":
+/// a receiving client SHOULD verify emptiness and say so): what metadata
+/// the sender's client left in, to be shown as a sender-client defect.
+pub fn check(att: &Attachment, data: &[u8]) -> Vec<String> {
+    crate::hygiene::residue(&att.mime, data)
 }
 
 fn nonce_for(index: u64) -> [u8; 12] {

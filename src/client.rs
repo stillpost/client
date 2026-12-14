@@ -22,6 +22,7 @@ use pamp::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::transport::{DepositAck, Transport};
 
@@ -265,6 +266,10 @@ pub struct Session {
     /// Chains for counters skipped by an out-of-order arrival.
     #[serde(default)]
     pub skipped: Vec<(u64, String)>,
+    /// When each skipped key was stored, by counter; keys older than 7
+    /// days are discarded.
+    #[serde(default)]
+    pub skipped_at: BTreeMap<u64, u64>,
     /// Recent `(counter, nonce)` pairs, to reject a replay.
     #[serde(default)]
     pub replay: Vec<(u64, String)>,
@@ -327,6 +332,7 @@ impl Session {
             send_counter: 0,
             recv_counter: 0,
             skipped: Vec::new(),
+            skipped_at: BTreeMap::new(),
             replay: Vec::new(),
             peer_mailbox_key: None,
             peer_deposit_cap: None,
@@ -377,6 +383,11 @@ pub struct StoredMessage {
     pub at: u64,
     #[serde(default)]
     pub parent_id: u64,
+    /// For a received 1:1 message: the hash of its sealed envelope, under
+    /// which the envelope and its franking tag are kept for an abuse
+    /// report (content draft, "Abuse reporting").
+    #[serde(default)]
+    pub envelope_hash: String,
 }
 
 impl StoredMessage {
@@ -453,6 +464,35 @@ struct State {
     /// History owed to a paired device: (device id hex, since).
     #[serde(default)]
     pending_history: Option<(String, u64)>,
+    /// Receipts held, `home-id.mailbox-commit.seq` hex to envelope hash
+    /// hex (relay draft, "Divergence receipts").
+    #[serde(default)]
+    receipts: BTreeMap<String, String>,
+    /// Home keys (hex) proven broken by equivocation evidence.
+    #[serde(default)]
+    broken_homes: Vec<String>,
+    /// This device's one-time KEM spool: (key id, seed hex, first used).
+    #[serde(default)]
+    spool: Vec<(u64, String, Option<u64>)>,
+    /// Home ids (hex) whose logs showed split views.
+    #[serde(default)]
+    refused_logs: Vec<String>,
+    #[serde(default)]
+    own_device_caps: BTreeMap<String, String>,
+    #[serde(default)]
+    sync_rotation: u64,
+    #[serde(default)]
+    last_sync_version: u64,
+    #[serde(default)]
+    revoked: bool,
+    #[serde(default)]
+    franked_sent: Vec<(String, String)>,
+    #[serde(default)]
+    franked_recv: Vec<(String, String, String)>,
+    #[serde(default)]
+    call_bases: BTreeMap<String, String>,
+    #[serde(default)]
+    pending_offers: Vec<String>,
     /// The ack log, each entry the hex of its CBOR.
     #[serde(default)]
     ack_log: Vec<String>,
@@ -549,12 +589,59 @@ pub struct Client {
     /// History owed to a paired device: (device id hex, since), sent once
     /// that device's session can take it.
     pub pending_history: Option<(String, u64)>,
+    /// Receipts held: `home-id.mailbox-commit.seq` to envelope hash.
+    pub receipts: BTreeMap<String, String>,
+    /// Home keys (hex) proven broken by two receipts that disagree.
+    pub broken_homes: Vec<String>,
+    /// This device's one-time KEM spool (core draft, "One-time prekey
+    /// spool"): `(key id, seed hex, first used at)`. Published unused
+    /// keys go in the record's intro key; a used key's secret is kept a
+    /// day for a second sender who picked the same key, then erased.
+    pub spool: Vec<(u64, String, Option<u64>)>,
+    /// Home ids (hex) whose transparency logs showed split views
+    /// (locator draft, "Split views"): refused until replaced.
+    pub refused_logs: Vec<String>,
+    /// Paired devices' device-capability hashes, by device id hex, so a
+    /// removal can revoke them at the homes.
+    pub own_device_caps: BTreeMap<String, String>,
+    /// The highest sync-key rotation counter seen.
+    pub sync_rotation: u64,
+    /// The newest sync blob version seen (rollback detection).
+    pub last_sync_version: u64,
+    /// Set when this device has been revoked from its account.
+    pub revoked: bool,
+    /// Franking tags of sealed bodies this device sent: (envelope hash,
+    /// tag), both hex (content draft, "Abuse reporting").
+    pub franked_sent: Vec<(String, String)>,
+    /// Sealed bodies this device opened, kept for a report: (envelope
+    /// hash, envelope, tag), hex.
+    pub franked_recv: Vec<(String, String, String)>,
+    /// The hash of the envelope `open_envelope` opened last, for the
+    /// message stored from it.
+    last_opened: Option<String>,
+    /// 1:1 call bases by peer device key, hex (calls draft, "1:1 calls").
+    pub call_bases: BTreeMap<String, String>,
+    /// Peer devices whose call offer awaits an answer or a hangup (calls
+    /// draft: a client that receives an offer MUST reply with one).
+    pub pending_offers: Vec<String>,
+    /// Heads gossiped by peers, waiting to be compared.
+    gossip_in: Vec<(AccountId, pamp::KtHead)>,
     /// Messages this account's other devices sent, as their transcripts
     /// arrive: `(peer account, text)`. Not persisted; a caller drains it
     /// to show them (the messages themselves are stored).
     pub synced_sent: Vec<(AccountId, String)>,
     /// Received messages that arrived by history transfer, likewise.
     pub synced_received: Vec<(AccountId, String)>,
+    /// Bytes a container adds around the next sealed body (the first
+    /// message's session-init), so the whole envelope fills its bucket.
+    pub(crate) pad_overhead: usize,
+    /// Things the user must be told (exhaustion, staged changes, home
+    /// refusals): drained by the interface.
+    pub notices: Vec<String>,
+    /// Content the client dropped as unrecognised, and other protocol
+    /// violations, as log lines (content draft: "MUST drop the message
+    /// and log it").
+    pub protocol_log: Vec<String>,
     /// This device's recent fetches and acks, for the sync blob's ack
     /// log (relay draft, "Divergence receipts"), newest last.
     pub ack_log: Vec<pamp::AckLogEntry>,
@@ -668,8 +755,25 @@ impl Client {
             sync_secret: None,
             pending_pair: None,
             pending_history: None,
+            receipts: BTreeMap::new(),
+            broken_homes: Vec::new(),
+            spool: Vec::new(),
+            refused_logs: Vec::new(),
+            gossip_in: Vec::new(),
+            own_device_caps: BTreeMap::new(),
+            sync_rotation: 0,
+            last_sync_version: 0,
+            revoked: false,
+            franked_sent: Vec::new(),
+            franked_recv: Vec::new(),
+            last_opened: None,
+            call_bases: BTreeMap::new(),
+            pending_offers: Vec::new(),
             synced_sent: Vec::new(),
             synced_received: Vec::new(),
+            pad_overhead: 0,
+            notices: Vec::new(),
+            protocol_log: Vec::new(),
             ack_log: Vec::new(),
             homes,
         };
@@ -713,8 +817,25 @@ impl Client {
             sync_secret: state.sync_secret,
             pending_pair: state.pending_pair,
             pending_history: state.pending_history,
+            receipts: state.receipts,
+            broken_homes: state.broken_homes,
+            spool: state.spool,
+            refused_logs: state.refused_logs,
+            gossip_in: Vec::new(),
+            own_device_caps: state.own_device_caps,
+            sync_rotation: state.sync_rotation,
+            last_sync_version: state.last_sync_version,
+            revoked: state.revoked,
+            franked_sent: state.franked_sent,
+            franked_recv: state.franked_recv,
+            last_opened: None,
+            call_bases: state.call_bases,
+            pending_offers: state.pending_offers,
             synced_sent: Vec::new(),
             synced_received: Vec::new(),
+            pad_overhead: 0,
+            notices: Vec::new(),
+            protocol_log: Vec::new(),
             ack_log: state
                 .ack_log
                 .iter()
@@ -767,6 +888,18 @@ impl Client {
             sync_secret: self.sync_secret.clone(),
             pending_pair: self.pending_pair.clone(),
             pending_history: self.pending_history.clone(),
+            receipts: self.receipts.clone(),
+            broken_homes: self.broken_homes.clone(),
+            spool: self.spool.clone(),
+            refused_logs: self.refused_logs.clone(),
+            own_device_caps: self.own_device_caps.clone(),
+            sync_rotation: self.sync_rotation,
+            last_sync_version: self.last_sync_version,
+            revoked: self.revoked,
+            franked_sent: self.franked_sent.clone(),
+            franked_recv: self.franked_recv.clone(),
+            call_bases: self.call_bases.clone(),
+            pending_offers: self.pending_offers.clone(),
             ack_log: self
                 .ack_log
                 .iter()
@@ -853,6 +986,9 @@ impl Client {
     /// Seals one content item for a peer and queues its envelope.
     pub fn seal_content(&mut self, peer: &PeerDevice, content: pamp::Content) -> Result<Envelope> {
         use rand::RngCore;
+        let caps = self.bearer_capabilities();
+        let cadence_msgs = caps.rekey_messages;
+        let cadence_days = caps.rekey_days.unwrap_or(7);
         let key = peer.key();
         let session = self
             .sessions
@@ -867,8 +1003,10 @@ impl Client {
         let mut rekey_out: Option<pamp::Rekey> = None;
         let mut rekey_secret: Option<[u8; 64]> = None;
         session.msgs_since_rekey += 1;
-        let due = session.msgs_since_rekey >= REKEY_CADENCE_MSGS
-            || now_secs().saturating_sub(session.last_rekey_at) > REKEY_CADENCE_DAYS * 86_400;
+        // The cadence is fields 4 and 6 of the bearer capabilities (core
+        // draft, "Cadence"); 32 messages or 7 days on HTTPS.
+        let due = session.msgs_since_rekey >= cadence_msgs
+            || now_secs().saturating_sub(session.last_rekey_at) > cadence_days * 86_400;
         if due {
             let (ratchet_sk, ratchet_pk) = pamp::crypto::kem_keygen()?;
             let mut ct_opt = None;
@@ -897,36 +1035,54 @@ impl Client {
                 round: session.my_rekey_round,
             });
         }
+        // Message keys are zeroed when they go out of scope (core draft,
+        // "Skipped keys": keys are zeroed after use).
         let (k_msg, k_mac) = pamp::message_keys(&chain);
+        let (k_msg, k_mac) = (Zeroizing::new(k_msg), Zeroizing::new(k_mac));
         let counter = session.send_counter;
         let mut nonce = [0u8; 12];
         nonce[..4].copy_from_slice(&counter.to_be_bytes()[4..]);
         rand::rngs::OsRng.fill_bytes(&mut nonce[4..]);
 
         let content_bytes = content.encode()?;
-        let fill: Vec<u8> = Vec::new();
-        let mac = pamp::message_mac(&k_mac, counter, &nonce, &content_bytes, &fill);
-        let sealed = pamp::SealedBody {
-            counter,
-            nonce,
-            mac,
-            content,
-            fill,
-            rekey: rekey_out,
+        // The body for a given fill length. Only the final one leaves
+        // this device; the others are discarded unseen.
+        let build = |n: usize| -> Result<Vec<u8>> {
+            let fill = vec![0u8; n];
+            let mac = pamp::message_mac(&k_mac, counter, &nonce, &content_bytes, &fill);
+            let sealed = pamp::SealedBody {
+                counter,
+                nonce,
+                mac,
+                content: content.clone(),
+                fill,
+                rekey: rekey_out.clone(),
+            };
+            let plaintext = sealed.encode()?;
+            let cipher = Aes256Gcm::new_from_slice(k_msg.as_slice())
+                .map_err(|e| Error::Crypto(e.to_string()))?;
+            let ciphertext = cipher
+                .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
+                .map_err(|e| Error::Crypto(e.to_string()))?;
+            // The counter and the nonce travel before the ciphertext, so
+            // the receiver can pick the right chain and open the body
+            // before it reads the map. The map repeats both and the
+            // receiver checks them.
+            let mut body = Vec::with_capacity(20 + ciphertext.len());
+            body.extend_from_slice(&counter.to_be_bytes());
+            body.extend_from_slice(&nonce);
+            body.extend_from_slice(&ciphertext);
+            Ok(body)
         };
-        let plaintext = sealed.encode()?;
-        let cipher = Aes256Gcm::new_from_slice(&k_msg).map_err(|e| Error::Crypto(e.to_string()))?;
-        let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-
-        // The counter and the nonce travel before the ciphertext, so the
-        // receiver can pick the right chain and open the body before it
-        // reads the map. The map repeats both and the receiver checks them.
-        let mut body = Vec::with_capacity(20 + ciphertext.len());
-        body.extend_from_slice(&counter.to_be_bytes());
-        body.extend_from_slice(&nonce);
-        body.extend_from_slice(&ciphertext);
+        // Shaping (shaping draft, "Size classes"): the body is padded to
+        // the smallest bucket that fits, the ratchet header, the content
+        // and the fill included. The fill sits inside the AEAD.
+        let body = pad_to_bucket(self.pad_overhead, build)?;
+        // Every 1:1 sealed body is implicitly franked (content draft,
+        // "Abuse reporting"): the tag is kept with the envelope hash
+        // while K_mac is at hand, and the key is not.
+        let tag = pamp::franking_tag(&pamp::franking_key(&k_mac), &body);
+        let franked = (envelope_hash(&body), hex_encode(&tag));
 
         let mailbox_token = provisional_mailbox_token(&peer.account);
         let envelope = Envelope {
@@ -943,8 +1099,11 @@ impl Client {
             Some(r) => pamp::heal(&chain, &r),
             None => chain,
         };
-        session.k_chain = hex_encode(&pamp::chain_advance(&healed));
+        set_chain(session, &pamp::chain_advance(&healed));
         session.send_counter += 1;
+        self.franked_sent.push(franked);
+        let extra = self.franked_sent.len().saturating_sub(FRANK_SENT_KEPT);
+        self.franked_sent.drain(..extra);
         self.outbox.push(OutboxItem {
             peer: key,
             envelope_hex: hex_encode(&envelope.encode()?),
@@ -992,8 +1151,10 @@ impl Client {
                 .iter()
                 .position(|(c, _)| *c == counter)
                 .ok_or_else(|| Error::Crypto("counter outside the window".into()))?;
-            let (_, stored) = session.skipped.remove(pos);
-            let bytes = hex_decode(&stored)?;
+            let (_, mut stored) = session.skipped.remove(pos);
+            let bytes = hex_decode(&stored);
+            stored.zeroize();
+            let bytes = bytes?;
             bytes
                 .try_into()
                 .map_err(|_| Error::Crypto("chain size".into()))?
@@ -1005,14 +1166,19 @@ impl Client {
             let mut k = session.recv_counter;
             while k < counter {
                 session.skipped.push((k, hex_encode(&c)));
+                session.skipped_at.insert(k, now_secs());
                 c = pamp::chain_advance(&c);
                 k += 1;
             }
             c
         };
 
+        // Message keys are zeroed when they go out of scope (core draft,
+        // "Skipped keys": keys are zeroed after use).
         let (k_msg, k_mac) = pamp::message_keys(&chain);
-        let cipher = Aes256Gcm::new_from_slice(&k_msg).map_err(|e| Error::Crypto(e.to_string()))?;
+        let (k_msg, k_mac) = (Zeroizing::new(k_msg), Zeroizing::new(k_mac));
+        let cipher = Aes256Gcm::new_from_slice(k_msg.as_slice())
+            .map_err(|e| Error::Crypto(e.to_string()))?;
         let plaintext = cipher
             .decrypt(Nonce::from_slice(&nonce), &envelope.body[20..])
             .map_err(|e| Error::Crypto(e.to_string()))?;
@@ -1059,6 +1225,31 @@ impl Client {
         if !constant_time_eq(&mac, &sealed.mac) {
             return Err(Error::Crypto("bad message MAC".into()));
         }
+        {
+            let tag = pamp::franking_tag(&pamp::franking_key(&k_mac), &envelope.body);
+            let hash = envelope_hash(&envelope.body);
+            self.franked_recv
+                .push((hash.clone(), hex_encode(&envelope.body), hex_encode(&tag)));
+            let extra = self.franked_recv.len().saturating_sub(FRANK_RECV_KEPT);
+            self.franked_recv.drain(..extra);
+            self.last_opened = Some(hash);
+        }
+        // A 1:1 call offer names the counter of the message that carries
+        // it (field 5); the call base is derived from the chain key at
+        // that counter, which is the one that opened this message (calls
+        // draft, "1:1 calls").
+        if sealed.content.content_type == 15 {
+            if let Ok(cc) = pamp::CallControl::decode(&sealed.content.payload) {
+                if cc.action == 0 && cc.chain_counter == Some(counter) {
+                    let base = pamp::calls::CallBase::one_to_one(&chain);
+                    let k = peer.key();
+                    self.call_bases.insert(k.clone(), hex_encode(&base.0));
+                    if !self.pending_offers.contains(&k) {
+                        self.pending_offers.push(k);
+                    }
+                }
+            }
+        }
 
         if counter >= session.recv_counter {
             // Advance from the healed chain when a rekey arrived (core
@@ -1068,12 +1259,25 @@ impl Client {
                 Some(h) => h,
                 None => chain,
             };
-            session.k_chain = hex_encode(&pamp::chain_advance(&next));
+            set_chain(session, &pamp::chain_advance(&next));
             session.recv_counter = counter + 1;
         }
         session.replay.push((counter, nonce_hex));
         let floor = session.recv_counter.saturating_sub(RECV_WINDOW);
-        session.skipped.retain(|(c, _)| *c >= floor);
+        // Bound the window by count and by age, and drop what is gone.
+        let cutoff = now_secs().saturating_sub(SKIPPED_KEY_DAYS * 86_400);
+        let fresh = |c: &u64, at: &BTreeMap<u64, u64>| at.get(c).is_none_or(|t| *t >= cutoff);
+        let times = session.skipped_at.clone();
+        session
+            .skipped
+            .iter_mut()
+            .filter(|(c, _)| !(*c >= floor && fresh(c, &times)))
+            .for_each(|(_, k)| k.zeroize());
+        session
+            .skipped
+            .retain(|(c, k)| *c >= floor && fresh(c, &times) && !k.is_empty());
+        let kept: Vec<u64> = session.skipped.iter().map(|(c, _)| *c).collect();
+        session.skipped_at.retain(|c, _| kept.contains(c));
         session.replay.retain(|(c, _)| *c >= floor);
         self.save()?;
         Ok(sealed.content)
@@ -1088,7 +1292,10 @@ impl Client {
             .get_mut(&key)
             .ok_or_else(|| Error::NotFound(key))?;
         let chain = session.chain()?;
-        session.k_chain = hex_encode(&pamp::heal(&chain, secret));
+        set_chain(session, &pamp::heal(&chain, secret));
+        for (_, k) in session.skipped.iter_mut() {
+            k.zeroize();
+        }
         session.skipped.clear();
         session.replay.clear();
         self.save()
@@ -1116,6 +1323,7 @@ impl Client {
     fn ensure_home_pin(&mut self, transport: &dyn Transport) -> Result<()> {
         let pk = transport.home_key()?;
         let hex = hex_encode(&pk);
+        self.refuse_if_broken(&hex)?;
         match &self.pinned_home_key {
             None => {
                 self.pinned_home_key = Some(hex);
@@ -1152,6 +1360,67 @@ impl Client {
         if self.ack_log.len() > ACK_LOG_MAX {
             let extra = self.ack_log.len() - ACK_LOG_MAX;
             self.ack_log.drain(..extra);
+        }
+    }
+
+    fn refuse_if_broken(&self, home_key_hex: &str) -> Result<()> {
+        if self.broken_homes.iter().any(|h| h == home_key_hex) {
+            return Err(Error::Crypto(
+                "home refused: it signed two receipts that disagree (equivocation); its key is broken until replaced"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Keeps a verified receipt and checks it against the ones held
+    /// (relay draft, "Divergence receipts"): two receipts with the same
+    /// mailbox commitment and sequence but different envelope hashes are
+    /// equivocation evidence, and the home's key is treated as broken.
+    fn note_receipt(
+        &mut self,
+        home_key: &[u8],
+        token: &[u8; 32],
+        seq: u64,
+        envelope: &[u8],
+    ) -> Result<()> {
+        let mut home_id = [0u8; 32];
+        home_id.copy_from_slice(&Sha512::digest(home_key)[..32]);
+        let mut h = Sha512::new();
+        h.update(b"pamp/ack/mailbox/1");
+        h.update(token);
+        let commit = h.finalize();
+        let key = format!(
+            "{}.{}.{seq}",
+            hex_encode(&home_id),
+            hex_encode(&commit[..32])
+        );
+        let hash = hex_encode(&Sha512::digest(envelope)[..32]);
+        match self.receipts.get(&key) {
+            Some(held) if *held != hash => {
+                let hk = hex_encode(home_key);
+                if !self.broken_homes.contains(&hk) {
+                    self.broken_homes.push(hk);
+                }
+                self.save()?;
+                Err(Error::Crypto(
+                    "home equivocated: two receipts for one mailbox sequence name different envelopes"
+                        .into(),
+                ))
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.receipts.insert(key, hash);
+                // A bounded store: the oldest keys go (the map orders by
+                // key, which is close enough for a cap).
+                while self.receipts.len() > 8192 {
+                    let first = self.receipts.keys().next().cloned();
+                    if let Some(k) = first {
+                        self.receipts.remove(&k);
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1290,6 +1559,7 @@ impl Client {
     fn ensure_second_pin(&mut self, transport_b: &dyn Transport) -> Result<[u8; 32]> {
         let pk = transport_b.home_key()?;
         let hex = hex_encode(&pk);
+        self.refuse_if_broken(&hex)?;
         match &self.second_home_key {
             None => {
                 self.second_home_key = Some(hex);
@@ -1731,6 +2001,7 @@ impl Client {
             payload_hex: hex_encode(text.as_bytes()),
             at: now_secs(),
             parent_id: 0,
+            envelope_hash: String::new(),
         });
         self.save()?;
         Ok(())
@@ -1928,6 +2199,7 @@ impl Client {
             payload_hex: hex_encode(text.as_bytes()),
             at: now_secs(),
             parent_id: 0,
+            envelope_hash: String::new(),
         });
         self.contact_packs.insert(
             hex_encode(&record.account_id),
@@ -1990,8 +2262,25 @@ impl Client {
         let peer = PeerDevice::new(record.account_id, device.device_id);
         // Encapsulate to this device's KEM key from the verified roster
         // (field 3): one session per recipient device (pinned for -01;
-        // -00 encapsulates once, to the record's intro key).
-        let intro = &device.kem_pk;
+        // -00 encapsulates once, to the record's intro key). For the
+        // device that holds the intro key, a published one-time key is
+        // used instead when there is one (core draft, "One-time prekey
+        // spool"); with none, the message rests on the intro key alone
+        // and the user is told ("Exhaustion").
+        let owns_intro = device.kem_pk == record.intro_key.intro_kem_pk;
+        let one_time = if owns_intro && !record.intro_key.one_time.is_empty() {
+            let i = (rand::rngs::OsRng.next_u32() as usize) % record.intro_key.one_time.len();
+            Some(record.intro_key.one_time[i].kem_pk.clone())
+        } else {
+            if owns_intro {
+                self.notices.push(format!(
+                    "{}: no one-time keys published; this first message has reduced forward secrecy",
+                    hex_encode(&record.account_id[..8])
+                ));
+            }
+            None
+        };
+        let intro = one_time.as_ref().unwrap_or(&device.kem_pk);
         let mut pk_bytes = Vec::with_capacity(intro.pk_x.len() + intro.pk_ml.len());
         pk_bytes.extend_from_slice(&intro.pk_x);
         pk_bytes.extend_from_slice(&intro.pk_ml);
@@ -2056,7 +2345,17 @@ impl Client {
 
         // Seal the text under the new session and wrap it with the
         // handshake map.
-        let envelope = self.seal_content(&peer, content)?;
+        // The whole first-message container fills its bucket: the
+        // session-init map is overhead around the sealed body (a sealed
+        // body of 256 bytes or more takes a three-byte length header).
+        let empty = pamp::FirstMessage {
+            init: init.clone(),
+            sealed: Vec::new(),
+        };
+        self.pad_overhead = empty.encode()?.len() + 2;
+        let sealed = self.seal_content(&peer, content);
+        self.pad_overhead = 0;
+        let envelope = sealed?;
         let fm = pamp::FirstMessage {
             init,
             sealed: envelope.body,
@@ -2081,6 +2380,10 @@ impl Client {
         let cap = pamp::intro_cap(&code.intro_secret);
         let ack = transport.deposit(&req, &cap)?;
         self.verify_home_ack(&ack, &env.body, &intro_token)?;
+        if !ack.sig.is_empty() {
+            let pk = hex_decode(self.pinned_home_key.as_deref().unwrap_or_default())?;
+            self.note_receipt(&pk, &intro_token, ack.seq, &env.body)?;
+        }
         // The first message also deposits to the record's second home,
         // when it names one, under that home's intro token.
         if let (Some(tb), Some(home_b)) = (self.second_transport(), record.homes.get(1)) {
@@ -2164,61 +2467,80 @@ impl Client {
                 self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
                 continue;
             }
-            // Decapsulate with this device's KEM key, which the record
-            // publishes as the intro key.
-            let sk = self.identity.device_kem_secret()?;
+            // Decapsulate with this device's KEM key, then with each key
+            // of its one-time spool: the sender may have used one (core
+            // draft, "One-time prekey spool"). Which key opens the sealed
+            // content is the answer; the init names none (pinned for -01).
             let mut ct = Vec::with_capacity(
                 fm.init.hybrid_kem_ct.ct_x.len() + fm.init.hybrid_kem_ct.ct_ml.len(),
             );
             ct.extend_from_slice(&fm.init.hybrid_kem_ct.ct_x);
             ct.extend_from_slice(&fm.init.hybrid_kem_ct.ct_ml);
-            let ss_intro = pamp::crypto::kem_decapsulate(&sk, &ct)?;
-            self.open_session(&sender, &ss_intro, &[0u8; 32])?;
-            {
-                let session = self
-                    .sessions
-                    .get_mut(&sender.key())
-                    .ok_or_else(|| Error::NotFound("no session".into()))?;
-                let mut pk_bytes = Vec::with_capacity(
-                    fm.init.ratchet_pk.pk_x.len() + fm.init.ratchet_pk.pk_ml.len(),
-                );
-                pk_bytes.extend_from_slice(&fm.init.ratchet_pk.pk_x);
-                pk_bytes.extend_from_slice(&fm.init.ratchet_pk.pk_ml);
-                session.peer_ratchet_pk = Some(hex_encode(&pk_bytes));
-            }
-            if let Some(ann) = &fm.init.epoch_announcement {
-                let session = self
-                    .sessions
-                    .get_mut(&sender.key())
-                    .ok_or_else(|| Error::NotFound("no session".into()))?;
-                session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
-                session.peer_epoch = Some(ann.epoch);
-                if let Some((_, cap)) = ann.homes.first() {
-                    session.peer_deposit_cap = Some(hex_encode(cap));
+            let mut candidates: Vec<(Option<u64>, pamp::crypto::KemSecretKey)> =
+                vec![(None, self.identity.device_kem_secret()?)];
+            for (id, seed, _) in &self.spool {
+                if let Ok(sk) = pamp::crypto::KemSecretKey::from_seed(&hex_decode(seed)?) {
+                    candidates.push((Some(*id), sk));
                 }
-                session.peer_home_caps = ann
-                    .homes
-                    .iter()
-                    .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
-                    .collect();
             }
-            // Open the sealed first content under the new session. A
-            // second home returns the same first message again; the
-            // replay window catches it.
-            let mut env = fetched.envelope.clone();
-            env.body = fm.sealed.clone();
-            let content = match self.open_envelope(&sender, &env) {
-                Ok(content) => content,
-                Err(_) => {
-                    // Sealed to another device of this account (the KEM's
-                    // implicit rejection gave a key that opens nothing):
-                    // not this device's session.
-                    self.sessions.remove(&sender.key());
-                    transport.ack(&token, &dev, fetched.seq)?;
-                    self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
-                    continue;
+            let mut opened: Option<(Option<u64>, pamp::Content)> = None;
+            for (key_id, sk) in candidates {
+                let ss_intro = pamp::crypto::kem_decapsulate(&sk, &ct)?;
+                self.open_session(&sender, &ss_intro, &[0u8; 32])?;
+                {
+                    let session = self
+                        .sessions
+                        .get_mut(&sender.key())
+                        .ok_or_else(|| Error::NotFound("no session".into()))?;
+                    let mut pk_bytes = Vec::with_capacity(
+                        fm.init.ratchet_pk.pk_x.len() + fm.init.ratchet_pk.pk_ml.len(),
+                    );
+                    pk_bytes.extend_from_slice(&fm.init.ratchet_pk.pk_x);
+                    pk_bytes.extend_from_slice(&fm.init.ratchet_pk.pk_ml);
+                    session.peer_ratchet_pk = Some(hex_encode(&pk_bytes));
+                    if let Some(ann) = &fm.init.epoch_announcement {
+                        session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
+                        session.peer_epoch = Some(ann.epoch);
+                        if let Some((_, cap)) = ann.homes.first() {
+                            session.peer_deposit_cap = Some(hex_encode(cap));
+                        }
+                        session.peer_home_caps = ann
+                            .homes
+                            .iter()
+                            .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
+                            .collect();
+                    }
                 }
+                let mut env = fetched.envelope.clone();
+                env.body = fm.sealed.clone();
+                match self.open_envelope(&sender, &env) {
+                    Ok(content) => {
+                        opened = Some((key_id, content));
+                        break;
+                    }
+                    // Not this key (the KEM's implicit rejection gave a
+                    // secret that opens nothing): try the next.
+                    Err(_) => {
+                        self.sessions.remove(&sender.key());
+                    }
+                }
+            }
+            let Some((used, content)) = opened else {
+                // Sealed to another device of this account.
+                transport.ack(&token, &dev, fetched.seq)?;
+                self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
+                continue;
             };
+            if let Some(id) = used {
+                // A one-time key is used once: it leaves the published
+                // spool, and its secret goes a day later.
+                let now = now_secs();
+                for e in self.spool.iter_mut() {
+                    if e.0 == id && e.2.is_none() {
+                        e.2 = Some(now);
+                    }
+                }
+            }
             accepted.push(sender);
             self.messages.push(StoredMessage {
                 peer: hex_encode(&sender.account),
@@ -2227,6 +2549,7 @@ impl Client {
                 payload_hex: hex_encode(&content.payload),
                 at: now_secs(),
                 parent_id: content.parent_id,
+                envelope_hash: self.last_opened.take().unwrap_or_default(),
             });
             if content.content_type == 1 {
                 if let Ok(text) = String::from_utf8(content.payload.clone()) {
@@ -2459,6 +2782,7 @@ impl Client {
             payload_hex: hex_encode(payload),
             at: now_secs(),
             parent_id,
+            envelope_hash: String::new(),
         });
         self.save()?;
         self.sync_sent(peer, content_type, payload, parent_id, transport);
@@ -2508,6 +2832,79 @@ impl Client {
                 let _ = self.send_with_device(&d, 22, &bytes, 0, transport, &cap);
             }
         }
+    }
+
+    /// The spool as published: unused keys, topped up to [`SPOOL_SIZE`];
+    /// used keys whose day of grace has passed are erased.
+    fn refresh_spool(&mut self) -> Result<Vec<pamp::OneTimeKem>> {
+        let now = now_secs();
+        self.spool
+            .retain(|(_, _, used)| used.is_none_or(|t| now.saturating_sub(t) < 86_400));
+        let mut next = self.spool.iter().map(|e| e.0).max().map_or(1, |m| m + 1);
+        while self.spool.iter().filter(|e| e.2.is_none()).count() < SPOOL_SIZE {
+            let (sk, _) = pamp::crypto::kem_keygen()?;
+            self.spool.push((next, hex_encode(&sk.to_seed()), None));
+            next += 1;
+        }
+        let mut out = Vec::new();
+        for (id, seed, used) in &self.spool {
+            if used.is_none() {
+                let pk = pamp::crypto::KemSecretKey::from_seed(&hex_decode(seed)?)?.public();
+                out.push(pamp::OneTimeKem {
+                    key_id: *id,
+                    kem_pk: pamp::HybridKemPk {
+                        pk_x: pk.x,
+                        pk_ml: pk.ml,
+                    },
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the published spool is low: half of it or more used. The
+    /// owning device then republishes its record ("Clients MUST keep the
+    /// spool full").
+    pub fn spool_low(&self) -> bool {
+        let Ok(record) = self.my_locator_record() else {
+            return false;
+        };
+        let published: Vec<u64> = record.intro_key.one_time.iter().map(|k| k.key_id).collect();
+        let used = self
+            .spool
+            .iter()
+            .filter(|e| e.2.is_some() && published.contains(&e.0))
+            .count();
+        !published.is_empty() && used * 2 >= published.len()
+    }
+
+    /// A warning when this account's published spool is empty ("MUST warn
+    /// when it is empty"): first messages then rest on the intro key alone.
+    pub fn spool_warning(&self) -> Option<String> {
+        let record = self.my_locator_record().ok()?;
+        record.intro_key.one_time.is_empty().then(|| {
+            "no one-time keys are published: first messages to you have reduced forward secrecy until the record is republished".to_string()
+        })
+    }
+
+    /// Republishes this account's record to refill the spool, root- or
+    /// device-signed; the homes, contact token and intro key stay.
+    pub fn refill_spool(
+        &mut self,
+        authority: Option<&RootAuthority>,
+        transport: &dyn Transport,
+    ) -> Result<()> {
+        let current = self.my_locator_record()?;
+        match authority {
+            Some(a) => {
+                self.locator_with_homes(a, current.version + 1, current.homes.clone())?;
+            }
+            None => {
+                self.locator_by_device(current.version + 1, current.homes.clone())?;
+            }
+        }
+        self.publish_locator(transport)?;
+        Ok(())
     }
 
     /// Sends this device's message history to another device of this
@@ -2644,6 +3041,7 @@ impl Client {
             payload_hex: hex_encode(&payload),
             at: at.unwrap_or_else(now_secs),
             parent_id: parent,
+            envelope_hash: String::new(),
         };
         // A transfer may repeat what this device already holds, under
         // this device's own receive time: the same message within five
@@ -2667,6 +3065,257 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// Looks this account's own record up through the log and acts on a
+    /// staged update (locator draft, "Staged updates and the veto
+    /// window"): one this device authored is reported as pending; one it
+    /// did not author is vetoed at once, by publishing a higher version
+    /// that restates the record in force, root-signed when `authority` is
+    /// given and device-signed otherwise. Returns what happened, if
+    /// anything, for the interface to show.
+    pub fn check_own_record(
+        &mut self,
+        authority: Option<&RootAuthority>,
+        transport: &dyn Transport,
+    ) -> Result<Option<String>> {
+        let code = self.contact_code()?;
+        let found = self.lookup(&code, transport)?;
+        let Some(staged) = found.staged else {
+            return Ok(None);
+        };
+        let mine = self
+            .my_locator_record()
+            .is_ok_and(|r| r.signed_bytes().ok() == staged.signed_bytes().ok());
+        if mine {
+            return Ok(Some(
+                "your locator change is pending (it takes effect after the veto window)".into(),
+            ));
+        }
+        // The veto: the record in force, restated at a higher version,
+        // effective at once (its homes and intro key are the ones in
+        // force, so a device-signed veto is not itself staged).
+        let in_force = found.record.clone();
+        self.my_locator = Some(hex_encode(&in_force.encode()?));
+        let version = staged.version + 1;
+        match authority {
+            Some(a) => self.locator_with_homes(a, version, in_force.homes.clone())?,
+            None => self.locator_by_device(version, in_force.homes.clone())?,
+        };
+        self.publish_locator(transport)?;
+        let line = format!(
+            "vetoed a locator change this device did not make (version {})",
+            staged.version
+        );
+        self.notices.push(line.clone());
+        Ok(Some(line))
+    }
+
+    /// The rekey timer (core draft, "Healing triggers" 3): every session
+    /// whose day limit has passed gets a rekey now, riding a typing-stopped
+    /// item (content type 13), even if nothing else is sent. Returns how
+    /// many sessions were rekeyed. Call it on the client's schedule.
+    pub fn heal_due(&mut self, transport: &dyn Transport) -> Result<usize> {
+        let days = self.bearer_capabilities().rekey_days.unwrap_or(7);
+        let now = now_secs();
+        let due: Vec<PeerDevice> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| now.saturating_sub(s.last_rekey_at) > days * 86_400)
+            .filter_map(|(k, _)| PeerDevice::from_key(k).ok())
+            .collect();
+        let stopped = pamp::cbor::encode(&pamp::cbor::Value::Map(vec![(
+            pamp::cbor::Value::Uint(1),
+            pamp::cbor::Value::Bool(false),
+        )]))?;
+        let mut n = 0;
+        for d in due {
+            let Ok(cap) = self.peer_device_capability(&d) else {
+                continue;
+            };
+            if self
+                .send_with_device(&d, 13, &stopped, 0, transport, &cap)
+                .is_ok()
+            {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Reports a received 1:1 message to the account that sent it (content
+    /// draft, "Abuse reporting", type 19): the sealed envelope verbatim
+    /// and its franking tag go to that account's own devices. `index` is
+    /// the message's position in [`Client::messages`].
+    pub fn report_message(
+        &mut self,
+        index: usize,
+        transport: &dyn Transport,
+    ) -> Result<DepositAck> {
+        let m = self
+            .messages
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::NotFound("no such message".into()))?;
+        if m.direction != "in" || m.envelope_hash.is_empty() {
+            return Err(Error::NotFound(
+                "only a received 1:1 message can be reported (rooms have no franking key)".into(),
+            ));
+        }
+        let (_, env, tag) = self
+            .franked_recv
+            .iter()
+            .find(|(h, _, _)| *h == m.envelope_hash)
+            .cloned()
+            .ok_or_else(|| Error::NotFound("the envelope is no longer kept".into()))?;
+        let report = pamp::AbuseReport {
+            envelope: hex_decode(&env)?,
+            tag: hex_decode(&tag)?
+                .try_into()
+                .map_err(|_| Error::Crypto("franking tag size".into()))?,
+        };
+        let peer: AccountId = hex_decode(&m.peer)?
+            .try_into()
+            .map_err(|_| Error::Crypto("account id size".into()))?;
+        let cap = self.peer_deposit_capability(&peer).unwrap_or([0u8; 32]);
+        self.send_with(&peer, 19, &report.encode()?, 0, transport, &cap)
+    }
+
+    /// Checks an abuse report against this device's own log of sent
+    /// envelopes. A match is surfaced as "the recipient reports this
+    /// message", and as no more: the tag proves nothing a recipient
+    /// could not have computed (ABUSE-1).
+    fn take_abuse_report(&mut self, from: &PeerDevice, payload: &[u8]) {
+        let Ok(report) = pamp::AbuseReport::decode(payload) else {
+            self.log_protocol(format!("a malformed abuse report from {}", from.key()));
+            return;
+        };
+        let hash = envelope_hash(&report.envelope);
+        let held = self
+            .franked_sent
+            .iter()
+            .find(|(h, _)| *h == hash)
+            .and_then(|(_, t)| hex_decode(t).ok());
+        let who = hex_encode(&from.account[..8]);
+        match held {
+            Some(t) if constant_time_eq(&t, &report.tag) => self.notices.push(format!(
+                "{who} reports a message this device sent (the recipient reports it; this is not proof of authorship)"
+            )),
+            Some(_) => self
+                .notices
+                .push(format!("{who} sent an abuse report whose tag does not match this device's log")),
+            None => self.notices.push(format!(
+                "{who} sent an abuse report for a message this device does not keep"
+            )),
+        }
+    }
+
+    /// Takes a push wake-up (https draft, "Push wake-up"). A wake-up is
+    /// content-free: one that carries any data is a protocol violation
+    /// and is logged, and its data is ignored. Either way the client then
+    /// fetches; a push never replaces the fetch.
+    pub fn take_wakeup(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            self.log_protocol(format!(
+                "protocol violation: a push wake-up carried {} bytes of data; ignored",
+                data.len()
+            ));
+        }
+    }
+
+    /// Gossips this client's newest head of its first home's log to every
+    /// contact whose record names the same first home (locator draft,
+    /// "In-band gossip"; the kt-head item names no log, so pinned for
+    /// -01: it is the log of the sender's first home). Returns how many
+    /// contacts it went to.
+    pub fn gossip_heads(&mut self, transport: &dyn Transport) -> Result<usize> {
+        let home = self.pinned_home_id()?;
+        let Some((size, root_hex)) = self.kt_heads.get(&hex_encode(&home)).cloned() else {
+            return Ok(0);
+        };
+        let root = hex_decode(&root_hex)?;
+        let item = pamp::cbor::encode(&pamp::cbor::Value::Map(vec![
+            (pamp::cbor::Value::Uint(1), pamp::cbor::Value::Uint(size)),
+            (pamp::cbor::Value::Uint(2), pamp::cbor::Value::Bytes(root)),
+        ]))?;
+        let mut n = 0;
+        let peers: Vec<AccountId> = self.peer_accounts();
+        for peer in peers {
+            if !self.shares_log(&peer, &home) {
+                continue;
+            }
+            let cap = self.peer_deposit_capability(&peer).unwrap_or([0u8; 32]);
+            if self.send_with(&peer, 17, &item, 0, transport, &cap).is_ok() {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Whether `peer`'s first home is `home` (its record is cached from
+    /// first contact; for this account's own devices, always).
+    fn shares_log(&self, peer: &AccountId, home: &[u8; 32]) -> bool {
+        if self.account_id().ok() == Some(*peer) {
+            return true;
+        }
+        self.contact_packs
+            .get(&hex_encode(peer))
+            .and_then(|(rec, _)| hex_decode(rec).ok())
+            .and_then(|b| pamp::LocatorRecord::decode(&b).ok())
+            .is_some_and(|r| r.homes.first().is_some_and(|h| h.home_id == *home))
+    }
+
+    /// Compares gossiped heads with this client's (locator draft, "Split
+    /// views"): same size and another root is equivocation, so the log
+    /// is refused loudly and our head goes back as evidence; a larger
+    /// head is proved by looking our own record up again (the lookup
+    /// checks consistency); a smaller one gets ours in return.
+    fn compare_gossip(&mut self, transport: &dyn Transport) {
+        let pending: Vec<(AccountId, pamp::KtHead)> = self.gossip_in.drain(..).collect();
+        let Ok(home) = self.pinned_home_id() else {
+            return;
+        };
+        let home_hex = hex_encode(&home);
+        for (peer, theirs) in pending {
+            if !self.shares_log(&peer, &home) {
+                continue;
+            }
+            let Some((size, root_hex)) = self.kt_heads.get(&home_hex).cloned() else {
+                continue;
+            };
+            let ours_root = hex_decode(&root_hex).unwrap_or_default();
+            if theirs.size == size && theirs.root.as_slice() != ours_root.as_slice() {
+                if !self.refused_logs.contains(&home_hex) {
+                    self.refused_logs.push(home_hex.clone());
+                }
+                self.notices.push(
+                    "the transparency log equivocated: a contact holds another head of the same size; the log is refused"
+                        .into(),
+                );
+                let _ = self.save();
+                let _ = self.gossip_heads(transport);
+            } else if theirs.size > size {
+                if let Ok(code) = self.contact_code() {
+                    if let Err(e) = self.lookup(&code, transport) {
+                        self.notices.push(format!(
+                            "a contact's newer log head could not be proved consistent: {e}"
+                        ));
+                    }
+                }
+            } else if theirs.size < size {
+                let _ = self.gossip_heads(transport);
+            }
+        }
+    }
+
+    pub(crate) fn protocol_log_push(&mut self, line: String) {
+        self.log_protocol(line);
+    }
+
+    fn log_protocol(&mut self, line: String) {
+        self.protocol_log.push(line);
+        let extra = self.protocol_log.len().saturating_sub(256);
+        self.protocol_log.drain(..extra);
     }
 
     /// The device sessions this client has with an account.
@@ -2701,6 +3350,11 @@ impl Client {
         transport: &dyn Transport,
         capability: &[u8],
     ) -> Result<DepositAck> {
+        if self.revoked {
+            return Err(Error::Crypto(
+                "this device was revoked from its account and sends nothing".into(),
+            ));
+        }
         let content = pamp::Content {
             content_type,
             payload: payload.to_vec(),
@@ -2724,6 +3378,10 @@ impl Client {
         // break leaves the message in the outbox so it can go to another
         // home.
         self.verify_home_ack(&ack, &req.envelope.body, &req.mailbox_token)?;
+        if !ack.sig.is_empty() {
+            let pk = hex_decode(self.pinned_home_key.as_deref().unwrap_or_default())?;
+            self.note_receipt(&pk, &req.mailbox_token, ack.seq, &req.envelope.body)?;
+        }
         // The second home: the same envelope under that home's token
         // and capability. A second-home failure costs latency, not
         // messages (relay draft, "Homes, two of them").
@@ -2738,12 +3396,20 @@ impl Client {
                         {
                             if let Some(pin) = self.second_home_key.clone() {
                                 if let Ok(pk_bytes) = hex_decode(&pin) {
-                                    let _ = verify_offline(
+                                    if verify_offline(
                                         &pk_bytes,
                                         &ack_b,
                                         &wire.envelope.body,
                                         &token_b,
-                                    );
+                                    ) && !ack_b.sig.is_empty()
+                                    {
+                                        let _ = self.note_receipt(
+                                            &pk_bytes,
+                                            &token_b,
+                                            ack_b.seq,
+                                            &wire.envelope.body,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2821,8 +3487,95 @@ impl Client {
         transport.push_subscribe(endpoint, keys, capability)
     }
 
-    /// Sends one call-control item. `action` is 0 offer, 1 answer, 2 ice
-    /// or 3 hangup. The media stays with the call engine.
+    /// Offers a 1:1 call to one peer device (calls draft, "Signalling"):
+    /// field 4 names the media scheme (0 native frames, 1 SFrame) and
+    /// field 5 the counter of the message carrying the offer, whose
+    /// sending chain key is the call base returned here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_offer(
+        &mut self,
+        peer: &PeerDevice,
+        sdp: &str,
+        candidates: &[Vec<u8>],
+        media_scheme: u64,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<(DepositAck, pamp::calls::CallBase)> {
+        let key = peer.key();
+        let (counter, chain) = {
+            let session = self
+                .sessions
+                .get(&key)
+                .ok_or_else(|| Error::NotFound("no session with this peer device".into()))?;
+            (session.send_counter, session.chain()?)
+        };
+        let call = pamp::CallControl {
+            action: 0,
+            sdp: sdp.to_string(),
+            candidates: candidates.to_vec(),
+            media_scheme: Some(media_scheme),
+            chain_counter: Some(counter),
+            rebase: None,
+        };
+        let base = pamp::calls::CallBase::one_to_one(&chain);
+        let ack = self.send_with_device(peer, 15, &call.encode()?, 0, transport, capability)?;
+        self.call_bases.insert(key, hex_encode(&base.0));
+        self.save()?;
+        Ok((ack, base))
+    }
+
+    /// The 1:1 call base agreed with a peer device by its latest offer.
+    pub fn call_base(&self, peer: &PeerDevice) -> Option<pamp::calls::CallBase> {
+        let b = hex_decode(self.call_bases.get(&peer.key())?).ok()?;
+        Some(pamp::calls::CallBase(b.try_into().ok()?))
+    }
+
+    /// Replies to an offer: `answer` sends an answer with `sdp`, and
+    /// otherwise a hangup. Either way the offer is no longer pending.
+    pub fn reply_offer(
+        &mut self,
+        peer: &PeerDevice,
+        answer: Option<&str>,
+        transport: &dyn Transport,
+        capability: &[u8],
+    ) -> Result<DepositAck> {
+        let call = pamp::CallControl {
+            action: if answer.is_some() { 1 } else { 3 },
+            sdp: answer.unwrap_or_default().to_string(),
+            candidates: Vec::new(),
+            media_scheme: None,
+            chain_counter: None,
+            rebase: None,
+        };
+        let ack = self.send_with_device(peer, 15, &call.encode()?, 0, transport, capability)?;
+        self.pending_offers.retain(|k| *k != peer.key());
+        self.save()?;
+        Ok(ack)
+    }
+
+    /// Hangs up every pending offer: for an interface with no call engine.
+    pub fn decline_pending_calls(&mut self, transport: &dyn Transport) -> usize {
+        let pending = self.pending_offers.clone();
+        let mut n = 0;
+        for k in pending {
+            let Ok(d) = PeerDevice::from_key(&k) else {
+                self.pending_offers.retain(|x| *x != k);
+                continue;
+            };
+            let Ok(cap) = self.peer_device_capability(&d) else {
+                continue;
+            };
+            if self.reply_offer(&d, None, transport, &cap).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Sends one call-control item. `action` is 1 answer, 2 ice or 3
+    /// hangup; an offer (0) goes to each of the peer's devices through
+    /// [`Client::call_offer`], native media scheme. The media stays with
+    /// the call engine.
     pub fn send_call(
         &mut self,
         peer: &AccountId,
@@ -2832,6 +3585,19 @@ impl Client {
         transport: &dyn Transport,
         capability: &[u8],
     ) -> Result<DepositAck> {
+        if action == 0 {
+            let mut first = None;
+            for d in self.peer_devices(peer) {
+                let cap = self
+                    .peer_device_capability(&d)
+                    .map(|c| c.to_vec())
+                    .unwrap_or_else(|_| capability.to_vec());
+                if let Ok((ack, _)) = self.call_offer(&d, sdp, candidates, 0, transport, &cap) {
+                    first.get_or_insert(ack);
+                }
+            }
+            return first.ok_or_else(|| Error::NotFound("no device took the offer".into()));
+        }
         let call = pamp::CallControl {
             action,
             sdp: sdp.to_string(),
@@ -2924,8 +3690,17 @@ impl Client {
         // Every device session with this account has its own mailbox.
         let mut out = Vec::new();
         for d in self.peer_devices(peer) {
+            // A revocation read on the way may end this device's part.
+            if self.revoked {
+                break;
+            }
+            if !self.sessions.contains_key(&d.key()) {
+                continue;
+            }
             out.extend(self.receive_from_device(&d, transport, capability)?);
         }
+        // Heads gossiped by this peer are compared with ours.
+        self.compare_gossip(transport);
         // History owed to one of this account's devices goes as soon as
         // that device's session has announced its mailbox.
         if self.account_id().ok() == Some(*peer) {
@@ -2957,7 +3732,8 @@ impl Client {
                 // scope is that envelope alone.
                 let content = match self.open_envelope(peer, &fetched.envelope) {
                     Ok(content) => content,
-                    Err(_) => {
+                    Err(e) => {
+                        self.log_protocol(format!("dropped an envelope from {}: {e}", peer.key()));
                         transport.ack(&token, capability, fetched.seq)?;
                         self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
                         continue;
@@ -2990,11 +3766,25 @@ impl Client {
                         rotate = true;
                     }
                 }
+                if content.content_type == 17 {
+                    if let Some(h) = gossip_head(&content.payload) {
+                        self.gossip_in.push((peer.account, h));
+                    }
+                }
+                if matches!(content.content_type, 23 | 24) {
+                    self.take_device_control(peer, content.content_type, &content.payload);
+                    transport.ack(&token, capability, fetched.seq)?;
+                    self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
+                    continue;
+                }
                 if content.content_type == 22 {
                     self.take_transcript(peer, &content);
                     transport.ack(&token, capability, fetched.seq)?;
                     self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
                     continue;
+                }
+                if content.content_type == 19 {
+                    self.take_abuse_report(peer, &content.payload);
                 }
                 self.messages.push(StoredMessage {
                     peer: hex_encode(&peer.account),
@@ -3003,6 +3793,7 @@ impl Client {
                     payload_hex: hex_encode(&content.payload),
                     at: now_secs(),
                     parent_id: content.parent_id,
+                    envelope_hash: self.last_opened.take().unwrap_or_default(),
                 });
                 if content.content_type == 1 {
                     if let Ok(text) = String::from_utf8(content.payload.clone()) {
@@ -3031,7 +3822,11 @@ impl Client {
                             for fetched in resp_b.envelopes {
                                 let content = match self.open_envelope(peer, &fetched.envelope) {
                                     Ok(content) => content,
-                                    Err(_) => {
+                                    Err(e) => {
+                                        self.log_protocol(format!(
+                                            "dropped an envelope from {}: {e}",
+                                            peer.key()
+                                        ));
                                         crate::transport::Transport::ack(
                                             &tb,
                                             &token,
@@ -3074,6 +3869,26 @@ impl Client {
                                         rotate = true;
                                     }
                                 }
+                                if content.content_type == 17 {
+                                    if let Some(h) = gossip_head(&content.payload) {
+                                        self.gossip_in.push((peer.account, h));
+                                    }
+                                }
+                                if matches!(content.content_type, 23 | 24) {
+                                    self.take_device_control(
+                                        peer,
+                                        content.content_type,
+                                        &content.payload,
+                                    );
+                                    crate::transport::Transport::ack(
+                                        &tb,
+                                        &token,
+                                        capability,
+                                        fetched.seq,
+                                    )?;
+                                    self.log_ack(Some(id_b), &token, fetched.seq);
+                                    continue;
+                                }
                                 if content.content_type == 22 {
                                     self.take_transcript(peer, &content);
                                     crate::transport::Transport::ack(
@@ -3085,6 +3900,9 @@ impl Client {
                                     self.log_ack(Some(id_b), &token, fetched.seq);
                                     continue;
                                 }
+                                if content.content_type == 19 {
+                                    self.take_abuse_report(peer, &content.payload);
+                                }
                                 self.messages.push(StoredMessage {
                                     peer: hex_encode(&peer.account),
                                     direction: "in".into(),
@@ -3092,6 +3910,7 @@ impl Client {
                                     payload_hex: hex_encode(&content.payload),
                                     at: now_secs(),
                                     parent_id: content.parent_id,
+                                    envelope_hash: self.last_opened.take().unwrap_or_default(),
                                 });
                                 if content.content_type == 1 {
                                     if let Ok(text) = String::from_utf8(content.payload.clone()) {
@@ -3282,6 +4101,11 @@ impl Client {
                 .ok_or_else(|| Error::NotFound("no pinned home key".into()))?,
         )?)?;
         let home = hex_encode(&self.pinned_home_id()?);
+        if self.refused_logs.contains(&home) {
+            return Err(Error::Crypto(
+                "this home's transparency log equivocated (two heads disagree): refused".into(),
+            ));
+        }
         let remembered = match self.kt_heads.get(&home) {
             Some((size, root)) => {
                 let root: [u8; 32] = hex_decode(root)?
@@ -3335,6 +4159,61 @@ impl Client {
         })
     }
 
+    /// This account's record as the first home's log holds it, found by
+    /// the account's label rather than a contact code (a recovered device
+    /// has no contact code). `None` when the log has no record for it.
+    /// Verified as [`Self::lookup`] verifies: head signature, proof
+    /// against the remembered head, record signature, label.
+    pub fn lookup_own(&mut self, transport: &dyn Transport) -> Result<Option<pamp::LocatorRecord>> {
+        self.ensure_home_pin(transport)?;
+        let log_key = pamp::crypto::RootPublicKey::from_bytes(&hex_decode(
+            self.pinned_home_key
+                .as_ref()
+                .ok_or_else(|| Error::NotFound("no pinned home key".into()))?,
+        )?)?;
+        let home = hex_encode(&self.pinned_home_id()?);
+        let remembered = match self.kt_heads.get(&home) {
+            Some((size, root)) => Some((
+                *size,
+                hex_decode(root)?
+                    .try_into()
+                    .map_err(|_| Error::Crypto("a remembered log root is malformed".into()))?,
+            )),
+            None => None,
+        };
+        let account = self.identity.account_bytes()?;
+        let label = pamp::kt_label(&account);
+        let resp = match transport.locator_get(&pamp::LocatorGetRequest {
+            label,
+            include_proof: true,
+            known_size: remembered.map(|(size, _)| size),
+        }) {
+            Ok(r) => r,
+            Err(Error::Transport(e))
+                if e.contains("404") || e.to_lowercase().contains("not found") =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        resp.head.verify(&log_key)?;
+        pamp::verify_locator_proof(&resp.record, &resp.head.head, remembered)?;
+        resp.record
+            .verify_signature(now_secs())
+            .map_err(|e| Error::Crypto(format!("the locator record does not verify: {e}")))?;
+        if resp.record.account_id != account {
+            return Err(Error::Crypto(
+                "the log returned another account's record".into(),
+            ));
+        }
+        self.kt_heads.insert(
+            home,
+            (resp.head.head.size, hex_encode(&resp.head.head.root)),
+        );
+        self.save()?;
+        Ok(Some(resp.record))
+    }
+
     /// First contact through the log: [`Self::lookup`], then
     /// [`Self::send_first_message`] to the verified record. This is the
     /// compliant path; handing `send_first_message` a record received
@@ -3346,6 +4225,14 @@ impl Client {
         transport: &dyn Transport,
     ) -> Result<(Lookup, DepositAck)> {
         let found = self.lookup(code, transport)?;
+        if found.staged.is_some() {
+            // Locator draft: "clients that observe a staged record MUST
+            // surface a 'locator change pending' notice".
+            self.notices.push(format!(
+                "locator change pending for {}",
+                hex_encode(&found.record.account_id[..8])
+            ));
+        }
         let ack = self.send_first_message(&found.record, code, text, transport)?;
         self.learn_peer_signers(&found.record)?;
         Ok((found, ack))
@@ -3528,11 +4415,42 @@ impl Client {
         effective_time: Option<u64>,
     ) -> Result<pamp::LocatorRecord> {
         use rand::RngCore;
+        let current = self.my_locator_record().ok();
+        // A republish keeps the contact token, its salt, the intro
+        // secret and the intro key: rotating them is a separate act
+        // (locator draft, "Rotation and blocking"), and changing the
+        // intro key would make a device-signed record staged.
         let kem_pk = self.identity.device_kem_public()?;
         let mut token_salt = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut token_salt);
         let mut intro_secret = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut intro_secret);
+        match (&current, self.intro_secret.as_deref()) {
+            (Some(c), Some(sec)) if hex_decode(sec)?.len() == 16 => {
+                token_salt = c.token_salt;
+                intro_secret.copy_from_slice(&hex_decode(sec)?);
+            }
+            _ => {
+                rand::rngs::OsRng.fill_bytes(&mut token_salt);
+                rand::rngs::OsRng.fill_bytes(&mut intro_secret);
+            }
+        }
+        let my_intro = pamp::HybridKemPk {
+            pk_x: kem_pk.x,
+            pk_ml: kem_pk.ml.clone(),
+        };
+        let intro_kem_pk = current
+            .as_ref()
+            .map(|c| c.intro_key.intro_kem_pk.clone())
+            .unwrap_or(my_intro.clone());
+        // The spool is published by the device that holds the intro
+        // key; another device keeps the published one as it is.
+        let one_time = if intro_kem_pk == my_intro {
+            self.refresh_spool()?
+        } else {
+            current
+                .as_ref()
+                .map(|c| c.intro_key.one_time.clone())
+                .unwrap_or_default()
+        };
         // The contact token is derived from the account identifier and
         // the salt, never random (locator draft, "What it is").
         let account_id = self.identity.account_bytes()?;
@@ -3556,9 +4474,25 @@ impl Client {
                             .into(),
                     ));
                 }
-                let mut roster = self.roster_unsigned(current.roster.version + 1)?;
-                roster.sign_by_device(me, &self.identity.device_sig_secret()?)?;
-                (roster, chain)
+                let unsigned = self.roster_unsigned(current.roster.version + 1)?;
+                // The same devices: the roster in force stays, and the
+                // chain does not grow.
+                let same = {
+                    let ids = |r: &pamp::Roster| {
+                        let mut v: Vec<([u8; 16], u64)> =
+                            r.devices.iter().map(|d| (d.device_id, d.status)).collect();
+                        v.sort();
+                        v
+                    };
+                    ids(&unsigned) == ids(&current.roster)
+                };
+                if same {
+                    (current.roster.clone(), current.roster_chain.clone())
+                } else {
+                    let mut roster = unsigned;
+                    roster.sign_by_device(me, &self.identity.device_sig_secret()?)?;
+                    (roster, chain)
+                }
             }
         };
         let devices: Vec<[u8; 16]> = roster
@@ -3574,11 +4508,8 @@ impl Client {
             devices,
             homes,
             intro_key: pamp::IntroKey {
-                intro_kem_pk: pamp::HybridKemPk {
-                    pk_x: kem_pk.x,
-                    pk_ml: kem_pk.ml.clone(),
-                },
-                one_time: Vec::new(),
+                intro_kem_pk,
+                one_time,
             },
             contact_token,
             issued_at: now_secs(),
@@ -3600,6 +4531,24 @@ impl Client {
         // Field 8 signs fields 1-7, 10, 11, 13, 14, 15 (and 12 when set),
         // never field 9: the log fills the proof in later (locator
         // draft, "Signing").
+        // A device-signed record that changes the homes or the intro key
+        // is staged: it takes effect after the 24-hour veto window
+        // (locator draft, "Staged updates and the veto window"). A
+        // root-signed one takes effect at once.
+        if authority.is_none() {
+            if let Some(c) = &current {
+                let ids = |hs: &[pamp::HomeEntry]| {
+                    let mut v: Vec<[u8; 32]> = hs.iter().map(|h| h.home_id).collect();
+                    v.sort();
+                    v
+                };
+                if ids(&c.homes) != ids(&record.homes)
+                    || c.intro_key.intro_kem_pk != record.intro_key.intro_kem_pk
+                {
+                    record.effective_time = Some(now_secs() + VETO_WINDOW_SECS);
+                }
+            }
+        }
         match authority {
             Some(a) => record.root_sig = a.sign(&record.signed_bytes()?),
             None => {
@@ -3698,11 +4647,25 @@ impl Client {
 
     /// The local sync payload, derived from the address book.
     pub fn sync_payload(&self) -> pamp::SyncPayload {
-        let conversations: Vec<pamp::ConversationEntry> = self
+        // Every account this client talks to: named contacts and every
+        // peer with a session (this account's own devices excluded).
+        let me = self.account_id().ok();
+        let mut accounts: Vec<String> = self
             .contacts
             .values()
+            .map(|c| c.account_id.clone())
+            .collect();
+        for a in self.peer_accounts() {
+            if Some(a) != me {
+                accounts.push(hex_encode(&a));
+            }
+        }
+        accounts.sort();
+        accounts.dedup();
+        let conversations: Vec<pamp::ConversationEntry> = accounts
+            .iter()
             .filter_map(|c| {
-                let account = hex_decode(&c.account_id).ok()?;
+                let account = hex_decode(c).ok()?;
                 let mut h = Sha256::new();
                 h.update(b"pamp/conversation/1");
                 h.update(&account);
@@ -3815,6 +4778,77 @@ fn capability_hash(cap: &[u8; 32]) -> [u8; 32] {
     hash
 }
 
+/// Replaces a session's chain key, zeroing the one it held.
+fn set_chain(session: &mut Session, next: &[u8; 64]) {
+    let mut old = std::mem::replace(&mut session.k_chain, hex_encode(next));
+    old.zeroize();
+}
+
+/// Franking tags kept for envelopes sent, and envelopes kept for
+/// reporting (oldest dropped first).
+const FRANK_SENT_KEPT: usize = 4096;
+const FRANK_RECV_KEPT: usize = 512;
+
+/// The key under which an envelope's franking tag is kept: SHA-512 of
+/// the sealed body, cut to 32 bytes, hex.
+fn envelope_hash(body: &[u8]) -> String {
+    hex_encode(&Sha512::digest(body)[..32])
+}
+
+/// A kt-head item (content type 17): `{1: tree size, 2: root hash}`.
+fn gossip_head(payload: &[u8]) -> Option<pamp::KtHead> {
+    let v = pamp::cbor::decode(payload).ok()?;
+    let mut r = pamp::cbor::MapReader::new(&v, "kt-head").ok()?;
+    let size = r.uint(1).ok()?;
+    let root: [u8; 32] = r.fixed(2).ok()?;
+    r.finish().ok()?;
+    Some(pamp::KtHead { size, root })
+}
+
+/// The size-class buckets of the default shaping profile, in bytes.
+pub(crate) const BUCKETS: [usize; 7] = [256, 1024, 4096, 16_384, 65_536, 262_144, 1_048_576];
+
+/// Builds bytes whose length grows with a fill length `n`, and finds the
+/// `n` that makes `overhead` plus that length exactly a bucket (shaping
+/// draft: pad to the smallest bucket that fits). Where a CBOR length
+/// header boundary makes exact impossible, the result is at most two
+/// bytes short of the bucket; it never exceeds it.
+pub(crate) fn pad_to_bucket(
+    overhead: usize,
+    build: impl Fn(usize) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let base = build(0)?;
+    let target = BUCKETS
+        .iter()
+        .copied()
+        .find(|b| *b >= base.len() + overhead)
+        .ok_or_else(|| Error::Pamp("a message does not fit size class 6".into()))?;
+    let mut n = target - overhead - base.len();
+    let mut best = base;
+    for _ in 0..6 {
+        let out = build(n)?;
+        let total = out.len() + overhead;
+        if total == target {
+            return Ok(out);
+        }
+        if total < target {
+            best = out;
+            n += target - total;
+        } else {
+            n = n.saturating_sub(total - target);
+        }
+    }
+    // A header boundary: the longest fill that stays inside the bucket.
+    while n > 0 {
+        n -= 1;
+        let out = build(n)?;
+        if out.len() + overhead <= target {
+            return Ok(out);
+        }
+    }
+    Ok(best)
+}
+
 fn size_class(len: usize) -> u64 {
     match len {
         0..=256 => 0,
@@ -3838,12 +4872,20 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// The receive window for counters that arrive out of order.
-const RECV_WINDOW: u64 = 64;
+/// The veto window of a staged locator update (locator draft, "Staged
+/// updates and the veto window"): 24 hours.
+pub const VETO_WINDOW_SECS: u64 = 24 * 3600;
+
+/// One-time keys kept published (core draft, "One-time prekey spool").
+pub const SPOOL_SIZE: usize = 8;
+
+/// The skipped-key window (core draft, "Skipped keys": 1000 keys, kept
+/// for 7 days).
+const RECV_WINDOW: u64 = 1000;
+const SKIPPED_KEY_DAYS: u64 = 7;
 
 /// The HTTPS rekey cadence: 32 messages or 7 days (core draft,
 /// "Cadence"; bearer capabilities fields 4 and 6).
-const REKEY_CADENCE_MSGS: u64 = 32;
-const REKEY_CADENCE_DAYS: u64 = 7;
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -3954,5 +4996,32 @@ mod tests {
         a.heal_session(&b_id, &secret).unwrap();
         b.heal_session(&a_id, &secret).unwrap();
         let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(test)]
+mod shaping_tests {
+    use super::*;
+
+    #[test]
+    fn bodies_fill_their_buckets() {
+        for content_len in [0usize, 10, 200, 900, 3000, 20_000] {
+            for overhead in [0usize, 1700] {
+                let out = pad_to_bucket(overhead, |n| {
+                    Ok(vec![0u8; content_len + 30 + n + if n > 23 { 2 } else { 0 }])
+                })
+                .unwrap();
+                let total = out.len() + overhead;
+                let target = BUCKETS
+                    .iter()
+                    .copied()
+                    .find(|b| *b >= content_len + 30 + overhead)
+                    .unwrap();
+                assert!(
+                    total <= target && target - total <= 2,
+                    "{content_len} {overhead}: {total} vs {target}"
+                );
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "stillpost-client"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -14,7 +14,7 @@ categories = ["cryptography"]
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-pamp = "1.0.8-draft00"
+pamp = "1.0.9-draft00"
 aes-gcm = "0.10"
 sha2 = "0.10"
 hkdf = "0.12"
@@ -32,6 +32,8 @@ ureq = "2"
 hmac = "0.12"
 hex = "0.4"
 
+zeroize = "1"
+
 [dev-dependencies]
 tempfile = "3"
 # The relay is a service, not a published crate; the end-to-end tests
@@ -39,6 +41,7 @@ tempfile = "3"
 stillpost-relay = { git = "https://github.com/stillpost/relay" }
 axum = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+
 
 
 
