@@ -346,6 +346,21 @@ impl Client {
 }
 
 impl PendingJoin {
+    /// [`Self::finish`] if the existing device has accepted; otherwise
+    /// the join back, to try again later.
+    pub fn try_finish(self) -> Result<std::result::Result<Client, PendingJoin>> {
+        let keys = PairingKeys::derive(&self.psk);
+        let t = HttpTransport::new(self.host.clone());
+        let granted = fetch_all(&t, &keys)?
+            .iter()
+            .any(|(_, body)| open(&subkey(&self.psk, GRANT), GRANT, body).is_some());
+        if granted {
+            Ok(Ok(self.finish()?))
+        } else {
+            Ok(Err(self))
+        }
+    }
+
     /// The new device's last step: reads the grant, verifies the record
     /// lists this device under the account's root, becomes a client of
     /// the account, and opens sessions with every contact's devices.
