@@ -13,7 +13,7 @@ const SEED: [u8; 153] = [0x5a; 153];
 async fn spawn_relay(merge_delay: u64) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let relay = pamp_relay::Relay::new()
+    let relay = stillpost_relay::Relay::new()
         .with_home_key(&SEED)
         .unwrap()
         .with_merge_delay(merge_delay);

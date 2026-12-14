@@ -13,7 +13,7 @@ const SEED_B: [u8; 153] = [0xa5; 153];
 async fn spawn_relay(seed: &[u8]) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let relay = pamp_relay::Relay::new().with_home_key(seed).unwrap();
+    let relay = stillpost_relay::Relay::new().with_home_key(seed).unwrap();
     let handle = tokio::spawn(async move {
         axum::serve(listener, relay.router()).await.unwrap();
     });

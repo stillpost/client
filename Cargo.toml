@@ -35,6 +35,6 @@ hex = "0.4"
 tempfile = "3"
 # The relay is a service, not a published crate; the end-to-end tests
 # fetch it from its repository. cargo publish drops this entry.
-pamp-relay = { git = "https://github.com/stillpost/relay" }
+stillpost-relay = { git = "https://github.com/stillpost/relay" }
 axum = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
