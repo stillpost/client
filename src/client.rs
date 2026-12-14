@@ -2576,12 +2576,17 @@ impl Client {
         let Some((dev_hex, since)) = self.pending_history.clone() else {
             return;
         };
-        let Ok(dev) = hex_decode(&dev_hex) else { return };
+        let Ok(dev) = hex_decode(&dev_hex) else {
+            return;
+        };
         let Ok(dev): std::result::Result<[u8; 16], _> = dev.try_into() else {
             return;
         };
         let Ok(me) = self.account_id() else { return };
-        if self.peer_device_capability(&PeerDevice::new(me, dev)).is_err() {
+        if self
+            .peer_device_capability(&PeerDevice::new(me, dev))
+            .is_err()
+        {
             return;
         }
         if self.send_history(&dev, since, transport).is_ok() {
