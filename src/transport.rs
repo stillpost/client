@@ -105,6 +105,19 @@ pub trait Transport {
     fn home_key(&self) -> Result<Vec<u8>> {
         Err(Error::Transport("home-key not supported".into()))
     }
+
+    /// The home's latest signed canary (`signed-statement` CBOR), or
+    /// `None` when it has published none (relay draft, "Canary and
+    /// seizure disclosure").
+    fn canary(&self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// The home's signed seizure disclosures, each `signed-statement`
+    /// CBOR.
+    fn disclosures(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
 }
 
 /// A PAMP relay over HTTPS.
@@ -203,6 +216,45 @@ impl Transport for HttpTransport {
     /// `GET /pamp/v1/home-key`.
     fn home_key(&self) -> Result<Vec<u8>> {
         self.get_raw("home-key")
+    }
+
+    /// `GET /pamp/v1/canary`; a `not_found` answer is no canary. (The
+    /// relay draft names no path; this one is pinned for -01.)
+    fn canary(&self) -> Result<Option<Vec<u8>>> {
+        let url = format!("{}/pamp/v1/canary", self.base);
+        match self.agent.get(&url).call() {
+            Ok(resp) => {
+                let mut out = Vec::new();
+                resp.into_reader().read_to_end(&mut out)?;
+                Ok(Some(out))
+            }
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(ureq::Error::Status(_, resp)) => Err(relay_error(resp)),
+            Err(e) => Err(Error::Transport(e.to_string())),
+        }
+    }
+
+    /// `GET /pamp/v1/disclosures`: a CBOR array of signed statements. A
+    /// home that does not serve the path has disclosed nothing.
+    fn disclosures(&self) -> Result<Vec<Vec<u8>>> {
+        let url = format!("{}/pamp/v1/disclosures", self.base);
+        let raw = match self.agent.get(&url).call() {
+            Ok(resp) => {
+                let mut out = Vec::new();
+                resp.into_reader().read_to_end(&mut out)?;
+                out
+            }
+            Err(ureq::Error::Status(404, _)) => return Ok(Vec::new()),
+            Err(ureq::Error::Status(_, resp)) => return Err(relay_error(resp)),
+            Err(e) => return Err(Error::Transport(e.to_string())),
+        };
+        match decode(&raw)? {
+            Value::Array(items) => items
+                .iter()
+                .map(|v| pamp::cbor::encode(v).map_err(|e| Error::Pamp(e.to_string())))
+                .collect(),
+            _ => Err(Error::Pamp("disclosures: expected a CBOR array".into())),
+        }
     }
 
     /// Deposits an envelope. The delivery capability travels in the

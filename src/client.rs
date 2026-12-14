@@ -404,6 +404,11 @@ struct State {
     /// draft, "Key transparency"; the consistency proof).
     #[serde(default)]
     kt_heads: BTreeMap<String, (u64, String)>,
+    /// The newest canary bucket seen at each home, by home key hex.
+    /// Once a home has published a canary, silence or a late one is a
+    /// refusal (relay draft, "Canary and seizure disclosure").
+    #[serde(default)]
+    canaries: BTreeMap<String, u64>,
 }
 
 /// A locator record found through the transparency log, verified, and
@@ -438,6 +443,21 @@ pub struct Client {
     pub second_home_key: Option<String>,
     /// The newest log head seen at each home: `(size, root hex)`.
     pub kt_heads: BTreeMap<String, (u64, String)>,
+    /// The newest canary bucket seen at each home, by home key hex.
+    pub canaries: BTreeMap<String, u64>,
+}
+
+/// What a home's canary and disclosures say (relay draft, "Canary and
+/// seizure disclosure").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeHealth {
+    /// The bucket of the current canary, or `None` for a home that has
+    /// never published one. A home that published once and then went
+    /// silent or late is not `None`: `check_home` refuses it.
+    pub canary_bucket: Option<u64>,
+    /// Mailbox tokens the home has disclosed as seized, verified under
+    /// its key. Those mailboxes are burned; their sessions rotate.
+    pub disclosed: Vec<[u8; 32]>,
 }
 
 impl Client {
@@ -467,6 +487,7 @@ impl Client {
             my_locator: None,
             second_home_key: None,
             kt_heads: BTreeMap::new(),
+            canaries: BTreeMap::new(),
         };
         client.save()?;
         Ok(client)
@@ -500,6 +521,7 @@ impl Client {
             my_locator: state.my_locator,
             second_home_key: state.second_home_key,
             kt_heads: state.kt_heads,
+            canaries: state.canaries,
         };
         if !client.identity.has_keys() {
             return Err(Error::Crypto(
@@ -536,6 +558,7 @@ impl Client {
             my_locator: self.my_locator.clone(),
             second_home_key: self.second_home_key.clone(),
             kt_heads: self.kt_heads.clone(),
+            canaries: self.canaries.clone(),
         }
     }
 
@@ -887,6 +910,85 @@ impl Client {
                 "home key pin break: this home's key differs from the pinned one".into(),
             )),
         }
+    }
+
+    /// Checks a home's canary and seizure disclosures (relay draft,
+    /// "Canary and seizure disclosure"). The home's key must be one this
+    /// client pinned. A canary is verified under it and compared with
+    /// the 48-hour deadline; disclosures are verified and returned.
+    ///
+    /// The draft pins the canary with the home key. This client pins it
+    /// on first sight: a home that has never published a canary is
+    /// reported (`canary_bucket: None`) but not refused, and once one has
+    /// been seen, a missing, late, rolled-back or forged canary is an
+    /// error, which the caller shows loudly and treats as a reason to
+    /// migrate.
+    pub fn check_home(&mut self, transport: &dyn Transport) -> Result<HomeHealth> {
+        let pk_bytes = transport.home_key()?;
+        let key_hex = hex_encode(&pk_bytes);
+        let pinned = self.pinned_home_key.as_deref() == Some(key_hex.as_str())
+            || self.second_home_key.as_deref() == Some(key_hex.as_str());
+        if !pinned {
+            return Err(Error::Crypto(
+                "canary check: this home's key is not a pinned one".into(),
+            ));
+        }
+        let pk = RootPublicKey::from_bytes(&pk_bytes).map_err(|e| Error::Crypto(e.to_string()))?;
+        let now_bucket = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() / 60)
+            .unwrap_or(0);
+        let seen = self.canaries.get(&key_hex).copied();
+        let canary_bucket = match transport.canary()? {
+            None => match seen {
+                None => None,
+                Some(last) => {
+                    return Err(Error::Crypto(format!(
+                        "home canary gone (last seen at bucket {last}): treat this home as dead or coerced, and migrate"
+                    )));
+                }
+            },
+            Some(bytes) => {
+                let signed = pamp::SignedStatement::decode(&bytes)
+                    .map_err(|e| Error::Pamp(e.to_string()))?;
+                signed.verify(&pk).map_err(|_| {
+                    Error::Crypto("home canary does not verify under the pinned key".into())
+                })?;
+                let bucket = signed.statement.bucket();
+                if !signed.canary_is_current(now_bucket, pamp::CANARY_DEADLINE_BUCKETS) {
+                    return Err(Error::Crypto(format!(
+                        "home canary late (bucket {bucket}, deadline 48 hours): treat this home as dead or coerced, and migrate"
+                    )));
+                }
+                if let Some(last) = seen {
+                    if bucket < last {
+                        return Err(Error::Crypto(format!(
+                            "home canary rolled back (bucket {bucket} after {last})"
+                        )));
+                    }
+                }
+                if seen != Some(bucket) {
+                    self.canaries.insert(key_hex, bucket);
+                    self.save()?;
+                }
+                Some(bucket)
+            }
+        };
+        let mut disclosed = Vec::new();
+        for bytes in transport.disclosures()? {
+            let signed =
+                pamp::SignedStatement::decode(&bytes).map_err(|e| Error::Pamp(e.to_string()))?;
+            signed.verify(&pk).map_err(|_| {
+                Error::Crypto("a seizure disclosure does not verify under the pinned key".into())
+            })?;
+            if let pamp::Statement::Seizure { tokens, .. } = signed.statement {
+                disclosed.extend(tokens);
+            }
+        }
+        Ok(HomeHealth {
+            canary_bucket,
+            disclosed,
+        })
     }
 
     /// A transport for the second home, when one is configured.

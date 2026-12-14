@@ -1,0 +1,100 @@
+//! The canary and seizure disclosures, checked the way the relay draft
+//! asks ("Canary and seizure disclosure"): verified under the pinned
+//! home key, pinned on first sight, refused once silent, late or
+//! forged.
+
+use pamp::Statement;
+use stillpost_client::transport::Transport;
+use stillpost_client::{Client, Config, HttpTransport};
+
+const SEED: [u8; 153] = [0x2e; 153];
+
+fn now_bucket() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 60
+}
+
+async fn start(relay: stillpost_relay::Relay) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, relay.router()).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn client_pinned_to(url: &str, dir: &tempfile::TempDir) -> Client {
+    let (mut client, _phrase) = Client::setup(Config::new(url, dir.path(), "canary")).unwrap();
+    let pk = HttpTransport::new(url).home_key().unwrap();
+    client.pinned_home_key = Some(hex::encode(pk));
+    client
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canary_is_pinned_then_its_absence_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // A home that never published: reported, not refused.
+    let url = start(stillpost_relay::Relay::new().with_home_key(&SEED).unwrap()).await;
+    let mut client = client_pinned_to(&url, &dir);
+    let t = HttpTransport::new(&url);
+    let health = tokio::task::block_in_place(|| client.check_home(&t)).unwrap();
+    assert_eq!(health.canary_bucket, None);
+    assert!(health.disclosed.is_empty());
+
+    // The same key publishes a canary and a disclosure: both verify.
+    let relay = stillpost_relay::Relay::new().with_home_key(&SEED).unwrap();
+    let bucket = now_bucket();
+    relay
+        .publish_statement(Statement::Canary { bucket })
+        .unwrap();
+    relay
+        .publish_statement(Statement::Seizure {
+            tokens: vec![[0x77; 32]],
+            bucket,
+        })
+        .unwrap();
+    let url2 = start(relay).await;
+    let t2 = HttpTransport::new(&url2);
+    let health = tokio::task::block_in_place(|| client.check_home(&t2)).unwrap();
+    assert_eq!(health.canary_bucket, Some(bucket));
+    assert_eq!(health.disclosed, vec![[0x77; 32]]);
+
+    // Back at a home with the same key and no canary: now that one was
+    // seen, silence is a refusal.
+    let err = tokio::task::block_in_place(|| client.check_home(&t)).unwrap_err();
+    assert!(err.to_string().contains("canary gone"), "{err}");
+
+    // A late canary is refused too.
+    let relay = stillpost_relay::Relay::new().with_home_key(&SEED).unwrap();
+    relay
+        .publish_statement(Statement::Canary {
+            bucket: bucket - pamp::CANARY_DEADLINE_BUCKETS - 5,
+        })
+        .unwrap();
+    let late = HttpTransport::new(start(relay).await);
+    let err = tokio::task::block_in_place(|| client.check_home(&late)).unwrap_err();
+    assert!(err.to_string().contains("canary late"), "{err}");
+
+    // The pin survives a reload.
+    let reloaded = Client::open(client.config.clone()).unwrap();
+    assert_eq!(reloaded.canaries.values().copied().max(), Some(bucket));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canary_under_another_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = stillpost_relay::Relay::new().with_home_key(&SEED).unwrap();
+    relay
+        .publish_statement(Statement::Canary {
+            bucket: now_bucket(),
+        })
+        .unwrap();
+    let url = start(relay).await;
+    let mut client = client_pinned_to(&url, &dir);
+    // A different home (different key) this client never pinned.
+    let other = HttpTransport::new(start(stillpost_relay::Relay::new()).await);
+    let err = tokio::task::block_in_place(|| client.check_home(&other)).unwrap_err();
+    assert!(err.to_string().contains("not a pinned one"), "{err}");
+}
