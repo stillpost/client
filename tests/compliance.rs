@@ -392,13 +392,15 @@ async fn a_rekey_is_sent_when_the_day_limit_passes() {
             .unwrap();
         bob.receive_intro(&t).unwrap();
         assert_eq!(alice.heal_due(&t).unwrap(), 0, "nothing is due yet");
-        for s in alice.sessions.values_mut() {
-            s.last_rekey_at -= 8 * 86_400;
-        }
         let ad = alice.device_capability().unwrap();
         alice
             .receive_from(&bob.account_id().unwrap(), &t, &ad)
             .unwrap();
+        // Age the session past the day limit with nothing else to send:
+        // the timer alone has to rekey it.
+        for s in alice.sessions.values_mut() {
+            s.last_rekey_at -= 8 * 86_400;
+        }
         assert_eq!(alice.heal_due(&t).unwrap(), 1, "the timer sends one rekey");
         assert_eq!(alice.heal_due(&t).unwrap(), 0, "and resets");
         let bd = bob.device_capability().unwrap();
@@ -596,5 +598,48 @@ async fn recovery_revokes_the_lost_device() {
         bob.first_contact(&fresh.contact_code().unwrap(), "welcome back", &t)
             .unwrap();
         assert_eq!(fresh.receive_intro(&t).unwrap().len(), 1);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_crossing_in_flight_keep_the_session() {
+    let url = spawn_relay().await;
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    tokio::task::block_in_place(|| {
+        let t = HttpTransport::new(&url);
+        let (mut alice, _) = account(&url, &dirs[0], "alice", 0x8d);
+        let (mut bob, _) = account(&url, &dirs[1], "bob", 0x8e);
+        alice
+            .first_contact(&bob.contact_code().unwrap(), "hi", &t)
+            .unwrap();
+        bob.receive_intro(&t).unwrap();
+        let (a_id, b_id) = (alice.account_id().unwrap(), bob.account_id().unwrap());
+        let (ad, bd) = (
+            alice.device_capability().unwrap(),
+            bob.device_capability().unwrap(),
+        );
+        alice.receive_from(&b_id, &t, &ad).unwrap();
+        bob.receive_from(&a_id, &t, &bd).unwrap();
+        // Both write at once, three times over, before either reads:
+        // each direction has its own chain, so nothing collides.
+        for round in 0..3 {
+            let ca = alice.peer_deposit_capability(&b_id).unwrap();
+            let cb = bob.peer_deposit_capability(&a_id).unwrap();
+            alice
+                .send_text(&b_id, &format!("alice {round}"), &t, &ca)
+                .unwrap();
+            bob.send_text(&a_id, &format!("bob {round}"), &t, &cb)
+                .unwrap();
+            assert_eq!(
+                bob.receive_from(&a_id, &t, &bd).unwrap(),
+                vec![format!("alice {round}")]
+            );
+            assert_eq!(
+                alice.receive_from(&b_id, &t, &ad).unwrap(),
+                vec![format!("bob {round}")]
+            );
+        }
+        assert!(alice.protocol_log.is_empty(), "{:?}", alice.protocol_log);
+        assert!(bob.protocol_log.is_empty(), "{:?}", bob.protocol_log);
     });
 }

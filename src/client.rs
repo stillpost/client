@@ -14,9 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
+pub use pamp::AccountId;
 use pamp::crypto::RootPublicKey;
 use pamp::{
-    AccountId, DepositRequest, Envelope, FetchRequest, KeySchedule, RecipientId, key_schedule,
+    DepositRequest, Envelope, FetchRequest, KeySchedule, RecipientId, key_schedule,
     mailbox_key_epoch0, mailbox_token as session_token,
 };
 use rand::RngCore;
@@ -260,7 +261,14 @@ pub struct Session {
     /// The peer account id, as hex.
     pub peer: String,
     pub k_root: String,
+    /// The sending chain key: this device's direction of the session.
     pub k_chain: String,
+    /// The receiving chain key: the peer device's direction. Two chains
+    /// so messages crossing in flight never collide (pinned for -01; see
+    /// [`direction_chain`]). Empty in a session stored before the split,
+    /// which cannot continue.
+    #[serde(default)]
+    pub k_recv: String,
     pub send_counter: u64,
     pub recv_counter: u64,
     /// Chains for counters skipped by an out-of-order arrival.
@@ -324,11 +332,12 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(peer: &AccountId, keys: &KeySchedule) -> Self {
+    fn new(me: &PeerDevice, peer: &PeerDevice, keys: &KeySchedule) -> Self {
         Session {
-            peer: hex_encode(peer),
+            peer: hex_encode(&peer.account),
             k_root: hex_encode(&keys.k_root),
-            k_chain: hex_encode(&keys.k_chain),
+            k_chain: hex_encode(&direction_chain(&keys.k_chain, me)),
+            k_recv: hex_encode(&direction_chain(&keys.k_chain, peer)),
             send_counter: 0,
             recv_counter: 0,
             skipped: Vec::new(),
@@ -350,8 +359,21 @@ impl Session {
         }
     }
 
+    /// The sending chain.
     fn chain(&self) -> Result<[u8; 64]> {
         hex_decode(&self.k_chain)?
+            .try_into()
+            .map_err(|_| Error::Crypto("chain size".into()))
+    }
+
+    /// The receiving chain.
+    fn recv_chain(&self) -> Result<[u8; 64]> {
+        if self.k_recv.is_empty() {
+            return Err(Error::Crypto(
+                "this session predates per-direction chains: make contact again".into(),
+            ));
+        }
+        hex_decode(&self.k_recv)?
             .try_into()
             .map_err(|_| Error::Crypto("chain size".into()))
     }
@@ -493,6 +515,18 @@ struct State {
     call_bases: BTreeMap<String, String>,
     #[serde(default)]
     pending_offers: Vec<String>,
+    #[serde(default)]
+    ble_secret: Option<String>,
+    #[serde(default)]
+    peer_ble_secrets: BTreeMap<String, String>,
+    #[serde(default)]
+    ble_queue: BTreeMap<String, Vec<(String, String, u64)>>,
+    #[serde(default)]
+    last_ble_typing: u64,
+    #[serde(default)]
+    ble_rx: BTreeMap<String, Vec<u8>>,
+    #[serde(default)]
+    secret_owed: Vec<String>,
     /// The ack log, each entry the hex of its CBOR.
     #[serde(default)]
     ack_log: Vec<String>,
@@ -624,6 +658,25 @@ pub struct Client {
     /// Peer devices whose call offer awaits an answer or a hangup (calls
     /// draft: a client that receives an offer MUST reply with one).
     pub pending_offers: Vec<String>,
+    /// This account's BLE secret, hex (BLE draft, "Discovery").
+    pub ble_secret: Option<String>,
+    /// Contacts' BLE secrets by account hex, so their advertisement
+    /// hints can be recognised.
+    pub peer_ble_secrets: BTreeMap<String, String>,
+    /// Envelopes waiting for a peer device in range over BLE: peer
+    /// device key to (offline token hex, encoded envelope hex, queued
+    /// at), with a
+    /// TTL of 7 days.
+    pub ble_queue: BTreeMap<String, Vec<(String, String, u64)>>,
+    /// When a typing indicator last went out over BLE, for the
+    /// 30-second minimum interval.
+    pub(crate) last_ble_typing: u64,
+    /// Envelope chunks received over BLE, per peer device, until they
+    /// form one complete CBOR item.
+    pub ble_rx: BTreeMap<String, Vec<u8>>,
+    /// Peer devices still owed this account's BLE secret: a first
+    /// contact cannot send it until the reply names a capability.
+    pub(crate) secret_owed: Vec<String>,
     /// Heads gossiped by peers, waiting to be compared.
     gossip_in: Vec<(AccountId, pamp::KtHead)>,
     /// Messages this account's other devices sent, as their transcripts
@@ -769,6 +822,12 @@ impl Client {
             last_opened: None,
             call_bases: BTreeMap::new(),
             pending_offers: Vec::new(),
+            ble_secret: None,
+            peer_ble_secrets: BTreeMap::new(),
+            ble_queue: BTreeMap::new(),
+            last_ble_typing: 0,
+            ble_rx: BTreeMap::new(),
+            secret_owed: Vec::new(),
             synced_sent: Vec::new(),
             synced_received: Vec::new(),
             pad_overhead: 0,
@@ -831,6 +890,12 @@ impl Client {
             last_opened: None,
             call_bases: state.call_bases,
             pending_offers: state.pending_offers,
+            ble_secret: state.ble_secret,
+            peer_ble_secrets: state.peer_ble_secrets,
+            ble_queue: state.ble_queue,
+            last_ble_typing: state.last_ble_typing,
+            ble_rx: state.ble_rx,
+            secret_owed: state.secret_owed,
             synced_sent: Vec::new(),
             synced_received: Vec::new(),
             pad_overhead: 0,
@@ -900,6 +965,12 @@ impl Client {
             franked_recv: self.franked_recv.clone(),
             call_bases: self.call_bases.clone(),
             pending_offers: self.pending_offers.clone(),
+            ble_secret: self.ble_secret.clone(),
+            peer_ble_secrets: self.peer_ble_secrets.clone(),
+            ble_queue: self.ble_queue.clone(),
+            last_ble_typing: self.last_ble_typing,
+            ble_rx: self.ble_rx.clone(),
+            secret_owed: self.secret_owed.clone(),
             ack_log: self
                 .ack_log
                 .iter()
@@ -938,8 +1009,9 @@ impl Client {
         };
         let keys = key_schedule(&a, &b, ss_intro, ss_psk);
         let key = peer.key();
+        let mine = PeerDevice::new(me, self.identity.device_bytes()?);
         self.sessions
-            .insert(key.clone(), Session::new(&peer.account, &keys));
+            .insert(key.clone(), Session::new(&mine, peer, &keys));
         self.save()?;
         self.sessions.get(&key).ok_or_else(|| Error::NotFound(key))
     }
@@ -985,8 +1057,20 @@ impl Client {
 
     /// Seals one content item for a peer and queues its envelope.
     pub fn seal_content(&mut self, peer: &PeerDevice, content: pamp::Content) -> Result<Envelope> {
+        self.seal_content_bearer(peer, content, &self.bearer_capabilities())
+    }
+
+    /// Seals one content item to a peer device under the rekey cadence
+    /// of `caps`: the bearer the message travels over decides when a
+    /// rekey rides it (core draft, "Cadence": fields 4 and 6 of the
+    /// bearer capabilities).
+    pub(crate) fn seal_content_bearer(
+        &mut self,
+        peer: &PeerDevice,
+        content: pamp::Content,
+        caps: &pamp::BearerCapabilities,
+    ) -> Result<Envelope> {
         use rand::RngCore;
-        let caps = self.bearer_capabilities();
         let cadence_msgs = caps.rekey_messages;
         let cadence_days = caps.rekey_days.unwrap_or(7);
         let key = peer.key();
@@ -1003,8 +1087,6 @@ impl Client {
         let mut rekey_out: Option<pamp::Rekey> = None;
         let mut rekey_secret: Option<[u8; 64]> = None;
         session.msgs_since_rekey += 1;
-        // The cadence is fields 4 and 6 of the bearer capabilities (core
-        // draft, "Cadence"); 32 messages or 7 days on HTTPS.
         let due = session.msgs_since_rekey >= cadence_msgs
             || now_secs().saturating_sub(session.last_rekey_at) > cadence_days * 86_400;
         if due {
@@ -1144,7 +1226,7 @@ impl Client {
         }
 
         let chain = if counter == session.recv_counter {
-            session.chain()?
+            session.recv_chain()?
         } else if counter < session.recv_counter {
             let pos = session
                 .skipped
@@ -1162,7 +1244,7 @@ impl Client {
             if counter - session.recv_counter > RECV_WINDOW {
                 return Err(Error::Crypto("counter outside the window".into()));
             }
-            let mut c = session.chain()?;
+            let mut c = session.recv_chain()?;
             let mut k = session.recv_counter;
             while k < counter {
                 session.skipped.push((k, hex_encode(&c)));
@@ -1259,7 +1341,7 @@ impl Client {
                 Some(h) => h,
                 None => chain,
             };
-            set_chain(session, &pamp::chain_advance(&next));
+            set_recv_chain(session, &pamp::chain_advance(&next));
             session.recv_counter = counter + 1;
         }
         session.replay.push((counter, nonce_hex));
@@ -1291,8 +1373,13 @@ impl Client {
             .sessions
             .get_mut(&key)
             .ok_or_else(|| Error::NotFound(key))?;
+        // Both directions: the caller runs this on both sides with one
+        // secret, so each side's sending chain meets the other's
+        // receiving chain healed alike.
         let chain = session.chain()?;
         set_chain(session, &pamp::heal(&chain, secret));
+        let recv = session.recv_chain()?;
+        set_recv_chain(session, &pamp::heal(&recv, secret));
         for (_, k) in session.skipped.iter_mut() {
             k.zeroize();
         }
@@ -2251,14 +2338,21 @@ impl Client {
         Ok(first)
     }
 
-    fn send_first_to_device(
+    /// Builds the first-message envelope to one device of a contact
+    /// whose verified record this client holds: the session opens here,
+    /// and the envelope goes under the intro token of the record's first
+    /// home. With a `transport`, this device's session mailbox is
+    /// registered at its home and announced; without one, the message
+    /// can travel by envelope file or BLE (envelope-file and BLE drafts,
+    /// "First contact": no capability is checked, because no home is
+    /// involved).
+    fn build_first(
         &mut self,
         record: &pamp::LocatorRecord,
-        code: &pamp::ContactCode,
         device: &pamp::DeviceEntry,
         content: pamp::Content,
-        transport: &dyn Transport,
-    ) -> Result<DepositAck> {
+        transport: Option<&dyn Transport>,
+    ) -> Result<pamp::Envelope> {
         let peer = PeerDevice::new(record.account_id, device.device_id);
         // Encapsulate to this device's KEM key from the verified roster
         // (field 3): one session per recipient device (pinned for -01;
@@ -2301,8 +2395,17 @@ impl Client {
         // Register my session mailbox and issue the peer a deposit
         // capability, announced with my epoch (relay draft, "The first
         // message and the reply path").
-        self.register_session_mailbox(&peer, transport)?;
-        let my_pairs = self.issue_home_caps(&peer, transport)?;
+        // With no home (a first message by envelope file or BLE), the
+        // announcement names no home: replies come back by the same
+        // kind of bearer, under the epoch-0 offline tokens both sides
+        // derive from the session.
+        let my_pairs = match transport {
+            Some(t) => {
+                self.register_session_mailbox(&peer, t)?;
+                self.issue_home_caps(&peer, t)?
+            }
+            None => Vec::new(),
+        };
         {
             let session = self
                 .sessions
@@ -2372,6 +2475,20 @@ impl Client {
             time_class: 0,
             body: body.clone(),
         };
+        Ok(env)
+    }
+
+    fn send_first_to_device(
+        &mut self,
+        record: &pamp::LocatorRecord,
+        code: &pamp::ContactCode,
+        device: &pamp::DeviceEntry,
+        content: pamp::Content,
+        transport: &dyn Transport,
+    ) -> Result<DepositAck> {
+        let env = self.build_first(record, device, content, Some(transport))?;
+        let intro_token = env.mailbox_token;
+        let body = env.body.clone();
         let req = pamp::DepositRequest {
             mailbox_token: intro_token,
             capability: None,
@@ -2419,6 +2536,111 @@ impl Client {
     /// mailbox"). The peer's epoch announcement is stored, so replies
     /// go to their session mailbox with the capability it issued.
     /// Returns `(sender, text)` for each accepted first message.
+    /// Takes one first message (a `FirstMessage` container under one of
+    /// this account's intro tokens), whatever bearer carried it: opens
+    /// the session it establishes and stores the content. `None` when
+    /// the session exists already (a duplicate from the second home or
+    /// a re-read file) or the message was sealed to another device of
+    /// this account. Returns the sender and, for a text, the text.
+    fn take_first_message(
+        &mut self,
+        envelope: &pamp::Envelope,
+    ) -> Result<Option<(PeerDevice, Option<String>)>> {
+        let fm = pamp::FirstMessage::decode(&envelope.body)?;
+        let sender = PeerDevice::new(fm.init.account_id, fm.init.device_id);
+        // A second home returns the same first message again. A
+        // session it would establish already exists, so this is
+        // the duplicate: acknowledge it and move on.
+        if self.sessions.contains_key(&sender.key()) {
+            return Ok(None);
+        }
+        // Decapsulate with this device's KEM key, then with each key
+        // of its one-time spool: the sender may have used one (core
+        // draft, "One-time prekey spool"). Which key opens the sealed
+        // content is the answer; the init names none (pinned for -01).
+        let mut ct = Vec::with_capacity(
+            fm.init.hybrid_kem_ct.ct_x.len() + fm.init.hybrid_kem_ct.ct_ml.len(),
+        );
+        ct.extend_from_slice(&fm.init.hybrid_kem_ct.ct_x);
+        ct.extend_from_slice(&fm.init.hybrid_kem_ct.ct_ml);
+        let mut candidates: Vec<(Option<u64>, pamp::crypto::KemSecretKey)> =
+            vec![(None, self.identity.device_kem_secret()?)];
+        for (id, seed, _) in &self.spool {
+            if let Ok(sk) = pamp::crypto::KemSecretKey::from_seed(&hex_decode(seed)?) {
+                candidates.push((Some(*id), sk));
+            }
+        }
+        let mut opened: Option<(Option<u64>, pamp::Content)> = None;
+        for (key_id, sk) in candidates {
+            let ss_intro = pamp::crypto::kem_decapsulate(&sk, &ct)?;
+            self.open_session(&sender, &ss_intro, &[0u8; 32])?;
+            {
+                let session = self
+                    .sessions
+                    .get_mut(&sender.key())
+                    .ok_or_else(|| Error::NotFound("no session".into()))?;
+                let mut pk_bytes = Vec::with_capacity(
+                    fm.init.ratchet_pk.pk_x.len() + fm.init.ratchet_pk.pk_ml.len(),
+                );
+                pk_bytes.extend_from_slice(&fm.init.ratchet_pk.pk_x);
+                pk_bytes.extend_from_slice(&fm.init.ratchet_pk.pk_ml);
+                session.peer_ratchet_pk = Some(hex_encode(&pk_bytes));
+                if let Some(ann) = &fm.init.epoch_announcement {
+                    session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
+                    session.peer_epoch = Some(ann.epoch);
+                    if let Some((_, cap)) = ann.homes.first() {
+                        session.peer_deposit_cap = Some(hex_encode(cap));
+                    }
+                    session.peer_home_caps = ann
+                        .homes
+                        .iter()
+                        .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
+                        .collect();
+                }
+            }
+            let mut env = envelope.clone();
+            env.body = fm.sealed.clone();
+            match self.open_envelope(&sender, &env) {
+                Ok(content) => {
+                    opened = Some((key_id, content));
+                    break;
+                }
+                // Not this key (the KEM's implicit rejection gave a
+                // secret that opens nothing): try the next.
+                Err(_) => {
+                    self.sessions.remove(&sender.key());
+                }
+            }
+        }
+        let Some((used, content)) = opened else {
+            // Sealed to another device of this account.
+            return Ok(None);
+        };
+        if let Some(id) = used {
+            // A one-time key is used once: it leaves the published
+            // spool, and its secret goes a day later.
+            let now = now_secs();
+            for e in self.spool.iter_mut() {
+                if e.0 == id && e.2.is_none() {
+                    e.2 = Some(now);
+                }
+            }
+        }
+        self.messages.push(StoredMessage {
+            peer: hex_encode(&sender.account),
+            direction: "in".into(),
+            content_type: content.content_type,
+            payload_hex: hex_encode(&content.payload),
+            at: now_secs(),
+            parent_id: content.parent_id,
+            envelope_hash: self.last_opened.take().unwrap_or_default(),
+        });
+        let text = (content.content_type == 1)
+            .then(|| String::from_utf8(content.payload.clone()).ok())
+            .flatten();
+        Ok(Some((sender, text)))
+    }
+
     pub fn receive_intro(&mut self, transport: &dyn Transport) -> Result<Vec<(AccountId, String)>> {
         self.ensure_home_pin(transport)?;
         let token = self.intro_mailbox_token()?;
@@ -2457,102 +2679,9 @@ impl Client {
             next_cursor: 0,
         };
         for fetched in resp.envelopes {
-            let fm = pamp::FirstMessage::decode(&fetched.envelope.body)?;
-            let sender = PeerDevice::new(fm.init.account_id, fm.init.device_id);
-            // A second home returns the same first message again. A
-            // session it would establish already exists, so this is
-            // the duplicate: acknowledge it and move on.
-            if self.sessions.contains_key(&sender.key()) {
-                transport.ack(&token, &dev, fetched.seq)?;
-                self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
-                continue;
-            }
-            // Decapsulate with this device's KEM key, then with each key
-            // of its one-time spool: the sender may have used one (core
-            // draft, "One-time prekey spool"). Which key opens the sealed
-            // content is the answer; the init names none (pinned for -01).
-            let mut ct = Vec::with_capacity(
-                fm.init.hybrid_kem_ct.ct_x.len() + fm.init.hybrid_kem_ct.ct_ml.len(),
-            );
-            ct.extend_from_slice(&fm.init.hybrid_kem_ct.ct_x);
-            ct.extend_from_slice(&fm.init.hybrid_kem_ct.ct_ml);
-            let mut candidates: Vec<(Option<u64>, pamp::crypto::KemSecretKey)> =
-                vec![(None, self.identity.device_kem_secret()?)];
-            for (id, seed, _) in &self.spool {
-                if let Ok(sk) = pamp::crypto::KemSecretKey::from_seed(&hex_decode(seed)?) {
-                    candidates.push((Some(*id), sk));
-                }
-            }
-            let mut opened: Option<(Option<u64>, pamp::Content)> = None;
-            for (key_id, sk) in candidates {
-                let ss_intro = pamp::crypto::kem_decapsulate(&sk, &ct)?;
-                self.open_session(&sender, &ss_intro, &[0u8; 32])?;
-                {
-                    let session = self
-                        .sessions
-                        .get_mut(&sender.key())
-                        .ok_or_else(|| Error::NotFound("no session".into()))?;
-                    let mut pk_bytes = Vec::with_capacity(
-                        fm.init.ratchet_pk.pk_x.len() + fm.init.ratchet_pk.pk_ml.len(),
-                    );
-                    pk_bytes.extend_from_slice(&fm.init.ratchet_pk.pk_x);
-                    pk_bytes.extend_from_slice(&fm.init.ratchet_pk.pk_ml);
-                    session.peer_ratchet_pk = Some(hex_encode(&pk_bytes));
-                    if let Some(ann) = &fm.init.epoch_announcement {
-                        session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
-                        session.peer_epoch = Some(ann.epoch);
-                        if let Some((_, cap)) = ann.homes.first() {
-                            session.peer_deposit_cap = Some(hex_encode(cap));
-                        }
-                        session.peer_home_caps = ann
-                            .homes
-                            .iter()
-                            .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
-                            .collect();
-                    }
-                }
-                let mut env = fetched.envelope.clone();
-                env.body = fm.sealed.clone();
-                match self.open_envelope(&sender, &env) {
-                    Ok(content) => {
-                        opened = Some((key_id, content));
-                        break;
-                    }
-                    // Not this key (the KEM's implicit rejection gave a
-                    // secret that opens nothing): try the next.
-                    Err(_) => {
-                        self.sessions.remove(&sender.key());
-                    }
-                }
-            }
-            let Some((used, content)) = opened else {
-                // Sealed to another device of this account.
-                transport.ack(&token, &dev, fetched.seq)?;
-                self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
-                continue;
-            };
-            if let Some(id) = used {
-                // A one-time key is used once: it leaves the published
-                // spool, and its secret goes a day later.
-                let now = now_secs();
-                for e in self.spool.iter_mut() {
-                    if e.0 == id && e.2.is_none() {
-                        e.2 = Some(now);
-                    }
-                }
-            }
-            accepted.push(sender);
-            self.messages.push(StoredMessage {
-                peer: hex_encode(&sender.account),
-                direction: "in".into(),
-                content_type: content.content_type,
-                payload_hex: hex_encode(&content.payload),
-                at: now_secs(),
-                parent_id: content.parent_id,
-                envelope_hash: self.last_opened.take().unwrap_or_default(),
-            });
-            if content.content_type == 1 {
-                if let Ok(text) = String::from_utf8(content.payload.clone()) {
+            if let Some((sender, text)) = self.take_first_message(&fetched.envelope)? {
+                accepted.push(sender);
+                if let Some(text) = text {
                     out.push((sender.account, text));
                 }
             }
@@ -2564,6 +2693,26 @@ impl Client {
         // mailbox with the capability it names (relay draft, "The
         // first message and the reply path").
         for sender in accepted {
+            // The sender's record, through the log by its account's
+            // public label: its device signers (to attribute envelope
+            // files and signed rooms) and the cached locator a client
+            // keeps for every contact (locator draft: "A client MUST
+            // cache the last locator and both homes it saw for every
+            // contact"). Best effort: a sender whose home is not ours
+            // has no record in this log.
+            if sender.account != self.account_id()? {
+                if let Ok(Some(record)) = self.lookup_account(&sender.account, transport) {
+                    let _ = self.learn_peer_signers(&record);
+                    let key = hex_encode(&record.account_id);
+                    let code = self
+                        .contact_packs
+                        .get(&key)
+                        .map(|(_, c)| c.clone())
+                        .unwrap_or_default();
+                    self.contact_packs
+                        .insert(key, (hex_encode(&record.encode()?), code));
+                }
+            }
             self.register_session_mailbox(&sender, transport)?;
             let pairs = self.issue_home_caps(&sender, transport)?;
             let session = self
@@ -2588,6 +2737,11 @@ impl Client {
                 transport,
                 &sender_cap,
             )?;
+            // The new contact gets this account's BLE secret (BLE draft,
+            // "Discovery"); this account's own devices hold it already.
+            if Some(sender.account) != self.account_id().ok() {
+                let _ = self.send_bearer_secret_to(&sender, transport, &sender_cap);
+            }
         }
         self.save()?;
         Ok(out)
@@ -3312,7 +3466,7 @@ impl Client {
         self.log_protocol(line);
     }
 
-    fn log_protocol(&mut self, line: String) {
+    pub(crate) fn log_protocol(&mut self, line: String) {
         self.protocol_log.push(line);
         let extra = self.protocol_log.len().saturating_sub(256);
         self.protocol_log.drain(..extra);
@@ -3709,6 +3863,141 @@ impl Client {
         Ok(out)
     }
 
+    /// This account's intro mailbox tokens, one per home in its record:
+    /// first messages by envelope file or BLE arrive under them.
+    pub(crate) fn my_intro_tokens(&self) -> Vec<[u8; 32]> {
+        self.my_locator_record()
+            .map(|r| r.homes.iter().map(|h| h.intro_mailbox_token).collect())
+            .unwrap_or_default()
+    }
+
+    /// First messages for a bearer with no home (envelope-file and BLE
+    /// drafts, "First contact"): one per active device of a contact whose
+    /// record and contact code this client holds, under the intro token
+    /// of the record's first home. The record is verified as a home
+    /// lookup would be, minus the log (no home is involved). Returns the
+    /// recipient device and its envelope.
+    pub fn first_message_offline(
+        &mut self,
+        record: &pamp::LocatorRecord,
+        code: &pamp::ContactCode,
+        text: &str,
+    ) -> Result<Vec<(PeerDevice, Envelope)>> {
+        record
+            .verify_signature(now_secs())
+            .map_err(|e| Error::Crypto(format!("the locator record does not verify: {e}")))?;
+        if !pamp::check_contact_token(&code.token, &record.account_id, &code.salt) {
+            return Err(Error::Crypto(
+                "the contact code does not match this account".into(),
+            ));
+        }
+        let devices: Vec<pamp::DeviceEntry> = record
+            .roster
+            .devices
+            .iter()
+            .filter(|d| d.status == pamp::identity::device_status::ACTIVE)
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        for device in devices {
+            let pd = PeerDevice::new(record.account_id, device.device_id);
+            if self.sessions.contains_key(&pd.key()) {
+                continue;
+            }
+            let content = pamp::Content {
+                content_type: 1,
+                payload: text.as_bytes().to_vec(),
+                ttl_seconds: 0,
+                thread_id: 0,
+                parent_id: 0,
+                parent_author: None,
+            };
+            let env = self.build_first(record, &device, content, None)?;
+            let _ = self.outbox.pop();
+            out.push((pd, env));
+        }
+        self.learn_peer_signers(record)?;
+        self.contact_packs.insert(
+            hex_encode(&record.account_id),
+            (hex_encode(&record.encode()?), hex_encode(&code.to_bytes())),
+        );
+        self.messages.push(StoredMessage {
+            peer: hex_encode(&record.account_id),
+            direction: "out".into(),
+            content_type: 1,
+            payload_hex: hex_encode(text.as_bytes()),
+            at: now_secs(),
+            parent_id: 0,
+            envelope_hash: String::new(),
+        });
+        self.save()?;
+        Ok(out)
+    }
+
+    /// Takes one envelope from a bearer with no home, routed by its
+    /// mailbox token: one of this account's intro tokens is a first
+    /// message, one of the offline tokens of a session belongs to that
+    /// session, anything else is not for this device (`Err`). Returns
+    /// the sender and, for a text, the text.
+    pub(crate) fn take_offline_envelope(
+        &mut self,
+        envelope: &Envelope,
+    ) -> Result<(PeerDevice, Option<String>)> {
+        if self.my_intro_tokens().contains(&envelope.mailbox_token) {
+            return match self.take_first_message(envelope)? {
+                Some(got) => Ok(got),
+                None => Err(Error::NotFound(
+                    "a first message already taken, or sealed to another device".into(),
+                )),
+            };
+        }
+        let mine = self.my_offline_tokens()?;
+        let Some((peer, _)) = mine.into_iter().find(|(_, t)| *t == envelope.mailbox_token) else {
+            return Err(Error::NotFound(
+                "an envelope for a mailbox this device does not hold".into(),
+            ));
+        };
+        let text = self.receive_offline(&peer, envelope)?;
+        Ok((peer, text))
+    }
+
+    /// The peer's mailbox token for a bearer with no home (relay draft,
+    /// "Mailbox token": the same derivation with a home id of 32 zero
+    /// bytes), which envelope files, BLE and LoRa address.
+    pub(crate) fn peer_offline_token(&self, peer: &PeerDevice) -> Result<[u8; 32]> {
+        self.peer_mailbox_token_for(peer, &pamp::relay::ZERO_HOME_ID)
+    }
+
+    /// My receiving tokens for a bearer with no home, across sessions
+    /// and epochs, each with the session it belongs to.
+    pub(crate) fn my_offline_tokens(&self) -> Result<Vec<(PeerDevice, [u8; 32])>> {
+        let mut out = Vec::new();
+        for key in self.sessions.keys() {
+            let peer = PeerDevice::from_key(key)?;
+            for token in self.my_mailbox_tokens_for(&peer, &pamp::relay::ZERO_HOME_ID)? {
+                out.push((peer.clone(), token));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Seals one content item to a peer device for a bearer with no
+    /// home: the rekey cadence of `caps` (the bearer's) and the offline
+    /// mailbox token. Nothing is queued for a home; the caller owns
+    /// delivery.
+    pub(crate) fn seal_offline(
+        &mut self,
+        peer: &PeerDevice,
+        content: pamp::Content,
+        caps: &pamp::BearerCapabilities,
+    ) -> Result<Envelope> {
+        let mut envelope = self.seal_content_bearer(peer, content, caps)?;
+        let _ = self.outbox.pop();
+        envelope.mailbox_token = self.peer_offline_token(peer)?;
+        self.save()?;
+        Ok(envelope)
+    }
+
     fn receive_from_device(
         &mut self,
         peer: &PeerDevice,
@@ -3739,66 +4028,15 @@ impl Client {
                         continue;
                     }
                 };
-                if content.content_type == 20 {
-                    // A mailbox epoch announcement (relay draft, "The
-                    // first message and the reply path"). Store the
-                    // peer's new epoch; it is not a message.
-                    if let Ok(ann) = pamp::EpochAnnouncement::decode(&content.payload) {
-                        if let Some(session) = self.sessions.get_mut(&peer.key()) {
-                            session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
-                            session.peer_epoch = Some(ann.epoch);
-                            if let Some((_, cap)) = ann.homes.first() {
-                                session.peer_deposit_cap = Some(hex_encode(cap));
-                            }
-                            session.peer_home_caps = ann
-                                .homes
-                                .iter()
-                                .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
-                                .collect();
-                        }
-                    }
-                    transport.ack(&token, capability, fetched.seq)?;
-                    self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
-                    continue;
+                if self
+                    .sessions
+                    .get(&peer.key())
+                    .is_some_and(|s| s.pending_rotation)
+                {
+                    rotate = true;
                 }
-                if let Some(session) = self.sessions.get(&peer.key()) {
-                    if session.pending_rotation {
-                        rotate = true;
-                    }
-                }
-                if content.content_type == 17 {
-                    if let Some(h) = gossip_head(&content.payload) {
-                        self.gossip_in.push((peer.account, h));
-                    }
-                }
-                if matches!(content.content_type, 23 | 24) {
-                    self.take_device_control(peer, content.content_type, &content.payload);
-                    transport.ack(&token, capability, fetched.seq)?;
-                    self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
-                    continue;
-                }
-                if content.content_type == 22 {
-                    self.take_transcript(peer, &content);
-                    transport.ack(&token, capability, fetched.seq)?;
-                    self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
-                    continue;
-                }
-                if content.content_type == 19 {
-                    self.take_abuse_report(peer, &content.payload);
-                }
-                self.messages.push(StoredMessage {
-                    peer: hex_encode(&peer.account),
-                    direction: "in".into(),
-                    content_type: content.content_type,
-                    payload_hex: hex_encode(&content.payload),
-                    at: now_secs(),
-                    parent_id: content.parent_id,
-                    envelope_hash: self.last_opened.take().unwrap_or_default(),
-                });
-                if content.content_type == 1 {
-                    if let Ok(text) = String::from_utf8(content.payload.clone()) {
-                        out.push(text);
-                    }
+                if let Some(text) = self.take_content(peer, content) {
+                    out.push(text);
                 }
                 transport.ack(&token, capability, fetched.seq)?;
                 self.log_ack(self.pinned_home_id().ok(), &token, fetched.seq);
@@ -3837,85 +4075,15 @@ impl Client {
                                         continue;
                                     }
                                 };
-                                if content.content_type == 20 {
-                                    if let Ok(ann) =
-                                        pamp::EpochAnnouncement::decode(&content.payload)
-                                    {
-                                        if let Some(session) = self.sessions.get_mut(&peer.key()) {
-                                            session.peer_mailbox_key =
-                                                Some(hex_encode(&ann.mailbox_key));
-                                            session.peer_epoch = Some(ann.epoch);
-                                            if let Some((_, cap)) = ann.homes.first() {
-                                                session.peer_deposit_cap = Some(hex_encode(cap));
-                                            }
-                                            session.peer_home_caps = ann
-                                                .homes
-                                                .iter()
-                                                .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
-                                                .collect();
-                                        }
-                                    }
-                                    crate::transport::Transport::ack(
-                                        &tb,
-                                        &token,
-                                        capability,
-                                        fetched.seq,
-                                    )?;
-                                    self.log_ack(Some(id_b), &token, fetched.seq);
-                                    continue;
+                                if self
+                                    .sessions
+                                    .get(&peer.key())
+                                    .is_some_and(|s| s.pending_rotation)
+                                {
+                                    rotate = true;
                                 }
-                                if let Some(session) = self.sessions.get(&peer.key()) {
-                                    if session.pending_rotation {
-                                        rotate = true;
-                                    }
-                                }
-                                if content.content_type == 17 {
-                                    if let Some(h) = gossip_head(&content.payload) {
-                                        self.gossip_in.push((peer.account, h));
-                                    }
-                                }
-                                if matches!(content.content_type, 23 | 24) {
-                                    self.take_device_control(
-                                        peer,
-                                        content.content_type,
-                                        &content.payload,
-                                    );
-                                    crate::transport::Transport::ack(
-                                        &tb,
-                                        &token,
-                                        capability,
-                                        fetched.seq,
-                                    )?;
-                                    self.log_ack(Some(id_b), &token, fetched.seq);
-                                    continue;
-                                }
-                                if content.content_type == 22 {
-                                    self.take_transcript(peer, &content);
-                                    crate::transport::Transport::ack(
-                                        &tb,
-                                        &token,
-                                        capability,
-                                        fetched.seq,
-                                    )?;
-                                    self.log_ack(Some(id_b), &token, fetched.seq);
-                                    continue;
-                                }
-                                if content.content_type == 19 {
-                                    self.take_abuse_report(peer, &content.payload);
-                                }
-                                self.messages.push(StoredMessage {
-                                    peer: hex_encode(&peer.account),
-                                    direction: "in".into(),
-                                    content_type: content.content_type,
-                                    payload_hex: hex_encode(&content.payload),
-                                    at: now_secs(),
-                                    parent_id: content.parent_id,
-                                    envelope_hash: self.last_opened.take().unwrap_or_default(),
-                                });
-                                if content.content_type == 1 {
-                                    if let Ok(text) = String::from_utf8(content.payload.clone()) {
-                                        out.push(text);
-                                    }
+                                if let Some(text) = self.take_content(peer, content) {
+                                    out.push(text);
                                 }
                                 crate::transport::Transport::ack(
                                     &tb,
@@ -3930,6 +4098,15 @@ impl Client {
                 }
             }
         }
+        // A secret owed since first contact goes once the peer's reply
+        // has named a capability.
+        if self.secret_owed.contains(&peer.key()) {
+            if let Ok(cap) = self.peer_device_capability(peer) {
+                if self.send_bearer_secret_to(peer, transport, &cap).is_ok() {
+                    self.secret_owed.retain(|k| *k != peer.key());
+                }
+            }
+        }
         self.save()?;
         // A completed rekey asks this side to announce a new mailbox
         // epoch (relay draft, "Mailbox token"): a fresh random key, the
@@ -3940,6 +4117,105 @@ impl Client {
             self.rotate_epoch(peer, transport)?;
         }
         Ok(out)
+    }
+
+    /// Handles one opened content item from a peer session: the path
+    /// every bearer shares, home or no home. Returns the text to show
+    /// when the item is a text message. Acknowledging is the caller's:
+    /// a home acks by sequence, and the offline bearers acknowledge in
+    /// their own way, or not at all.
+    fn take_content(&mut self, peer: &PeerDevice, content: pamp::Content) -> Option<String> {
+        if content.content_type == 20 {
+            // A mailbox epoch announcement (relay draft, "The first
+            // message and the reply path"). Store the peer's new epoch;
+            // it is not a message.
+            if let Ok(ann) = pamp::EpochAnnouncement::decode(&content.payload) {
+                if let Some(session) = self.sessions.get_mut(&peer.key()) {
+                    session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
+                    session.peer_epoch = Some(ann.epoch);
+                    if let Some((_, cap)) = ann.homes.first() {
+                        session.peer_deposit_cap = Some(hex_encode(cap));
+                    }
+                    session.peer_home_caps = ann
+                        .homes
+                        .iter()
+                        .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
+                        .collect();
+                }
+            }
+            return None;
+        }
+        if content.content_type == 17 {
+            if let Some(h) = gossip_head(&content.payload) {
+                self.gossip_in.push((peer.account, h));
+            }
+        }
+        if matches!(content.content_type, 23 | 24) {
+            self.take_device_control(peer, content.content_type, &content.payload);
+            return None;
+        }
+        if content.content_type == 22 {
+            self.take_transcript(peer, &content);
+            return None;
+        }
+        if content.content_type == 25 {
+            self.take_bearer_secret(peer, &content.payload);
+            return None;
+        }
+        if content.content_type == 19 {
+            self.take_abuse_report(peer, &content.payload);
+        }
+        self.messages.push(StoredMessage {
+            peer: hex_encode(&peer.account),
+            direction: "in".into(),
+            content_type: content.content_type,
+            payload_hex: hex_encode(&content.payload),
+            at: now_secs(),
+            parent_id: content.parent_id,
+            envelope_hash: self.last_opened.take().unwrap_or_default(),
+        });
+        if content.content_type == 1 {
+            return String::from_utf8(content.payload.clone()).ok();
+        }
+        None
+    }
+
+    /// Stores a contact's BLE secret, arrived as content type 25 (BLE
+    /// draft, "Discovery"): the secret is what lets this device
+    /// recognise the contact's rotating advertisement hints.
+    fn take_bearer_secret(&mut self, from: &PeerDevice, payload: &[u8]) {
+        let secret: Option<[u8; 32]> = (|| {
+            let v = pamp::cbor::decode(payload).ok()?;
+            let mut r = pamp::cbor::MapReader::new(&v, "bearer-secret").ok()?;
+            let secret = r.fixed::<32>(1).ok()?;
+            r.finish().ok()?;
+            Some(secret)
+        })();
+        match secret {
+            Some(secret) => {
+                self.peer_ble_secrets
+                    .insert(hex_encode(&from.account), hex_encode(&secret));
+                let _ = self.save();
+            }
+            None => self.log_protocol(format!(
+                "dropped a malformed bearer secret from {}",
+                from.key()
+            )),
+        }
+    }
+
+    /// Opens and handles one envelope that arrived over a bearer with
+    /// no home (envelope file, BLE, LoRa), addressed by the mailbox
+    /// token of the relay draft's zero-home derivation. Nothing is
+    /// acknowledged here: those bearers acknowledge in their own way,
+    /// or not at all.
+    pub(crate) fn receive_offline(
+        &mut self,
+        peer: &PeerDevice,
+        envelope: &Envelope,
+    ) -> Result<Option<String>> {
+        let content = self.open_envelope(peer, envelope)?;
+        Ok(self.take_content(peer, content))
     }
 
     /// Announces my next mailbox epoch for the session with `peer`.
@@ -4165,6 +4441,19 @@ impl Client {
     /// Verified as [`Self::lookup`] verifies: head signature, proof
     /// against the remembered head, record signature, label.
     pub fn lookup_own(&mut self, transport: &dyn Transport) -> Result<Option<pamp::LocatorRecord>> {
+        let account = self.identity.account_bytes()?;
+        self.lookup_account(&account, transport)
+    }
+
+    /// Any account's record as the first home's log holds it, by the
+    /// account's public label (locator draft, "VRF labels"), verified as
+    /// [`Self::lookup_own`] verifies. `None` when the log has none.
+    pub fn lookup_account(
+        &mut self,
+        account: &AccountId,
+        transport: &dyn Transport,
+    ) -> Result<Option<pamp::LocatorRecord>> {
+        let account = *account;
         self.ensure_home_pin(transport)?;
         let log_key = pamp::crypto::RootPublicKey::from_bytes(&hex_decode(
             self.pinned_home_key
@@ -4181,7 +4470,6 @@ impl Client {
             )),
             None => None,
         };
-        let account = self.identity.account_bytes()?;
         let label = pamp::kt_label(&account);
         let resp = match transport.locator_get(&pamp::LocatorGetRequest {
             label,
@@ -4235,6 +4523,16 @@ impl Client {
         }
         let ack = self.send_first_message(&found.record, code, text, transport)?;
         self.learn_peer_signers(&found.record)?;
+        // The BLE secret goes to each contact when the contact is added
+        // (BLE draft, "Discovery"), sealed over the new session as
+        // content type 25 (pinned for -01). The reply names the deposit
+        // capability, so it is owed until then.
+        for d in self.peer_devices(&found.record.account_id) {
+            if !self.secret_owed.contains(&d.key()) {
+                self.secret_owed.push(d.key());
+            }
+        }
+        self.save()?;
         Ok((found, ack))
     }
 
@@ -4691,10 +4989,26 @@ impl Client {
                 at: now_secs(),
             })
             .collect();
+        // Field 3 carries this account's BLE secret (BLE draft,
+        // "Discovery": the secret is kept in the sync blob), as a CBOR
+        // map `{1: secret}`; pinned for -01.
+        let settings = match &self.ble_secret {
+            Some(hex) => hex_decode(hex)
+                .ok()
+                .and_then(|b| {
+                    pamp::cbor::encode(&pamp::cbor::Value::Map(vec![(
+                        pamp::cbor::Value::Uint(1),
+                        pamp::cbor::Value::Bytes(b),
+                    )]))
+                    .ok()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
         pamp::SyncPayload {
             conversations,
             watermarks,
-            settings: Vec::new(),
+            settings,
             contact_token_salts: Vec::new(),
             ack_log: self.ack_log.clone(),
         }
@@ -4778,10 +5092,33 @@ fn capability_hash(cap: &[u8; 32]) -> [u8; 32] {
     hash
 }
 
-/// Replaces a session's chain key, zeroing the one it held.
+/// Replaces a session's sending chain key, zeroing the one it held.
 fn set_chain(session: &mut Session, next: &[u8; 64]) {
     let mut old = std::mem::replace(&mut session.k_chain, hex_encode(next));
     old.zeroize();
+}
+
+/// Replaces a session's receiving chain key, zeroing the one it held.
+fn set_recv_chain(session: &mut Session, next: &[u8; 64]) {
+    let mut old = std::mem::replace(&mut session.k_recv, hex_encode(next));
+    old.zeroize();
+}
+
+/// One direction of a session's chain (pinned for -01). -00 has a single
+/// `K_ck` per session, which only works while messages strictly
+/// alternate: two messages in flight in opposite directions derive from
+/// the same chain position and the session desynchronises for good. The
+/// direction sent by device `X` starts at `HKDF-Expand(K_ck, "pamp/chain/dir/1"
+/// || account_X || device_X, 64)`, where `K_ck` is the core draft's.
+/// A rekey heals the chain it travels on; each side rekeys its own
+/// sending direction on its own cadence, so both directions heal.
+pub fn direction_chain(k_ck: &[u8; 64], sender: &PeerDevice) -> [u8; 64] {
+    let mut info = b"pamp/chain/dir/1".to_vec();
+    info.extend_from_slice(&sender.account);
+    info.extend_from_slice(&sender.device);
+    let mut out = [0u8; 64];
+    pamp::hkdf_expand(k_ck, &info, &mut out);
+    out
 }
 
 /// Franking tags kept for envelopes sent, and envelopes kept for

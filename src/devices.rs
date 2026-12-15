@@ -541,6 +541,20 @@ impl Client {
                 self.ack_log.push(e);
             }
         }
+        // Settings: this account's BLE secret travels in the sync blob
+        // (BLE draft, "Discovery"; `{1: secret}`, pinned for -01).
+        if !payload.settings.is_empty() {
+            let secret = (|| {
+                let v = pamp::cbor::decode(&payload.settings).ok()?;
+                let mut r = pamp::cbor::MapReader::new(&v, "sync settings").ok()?;
+                let secret: [u8; 32] = r.fixed(1).ok()?;
+                r.finish().ok()?;
+                Some(secret)
+            })();
+            if let Some(secret) = secret {
+                self.ble_secret = Some(hex_encode(&secret));
+            }
+        }
         self.last_sync_version = version;
         self.save()?;
         Ok(Some(version))

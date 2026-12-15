@@ -8,13 +8,17 @@
 pub use pamp as protocol;
 
 pub mod attachment;
+pub mod ble;
 pub mod call;
 pub mod client;
 pub mod devices;
+pub mod envelopefile;
 pub mod ffi;
 pub mod hygiene;
+pub mod lora;
 pub mod pairing;
 pub mod qr;
+pub mod rnode;
 pub mod room;
 pub mod sframe;
 pub mod transport;
