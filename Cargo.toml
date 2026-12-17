@@ -1,6 +1,6 @@
 [package]
 name = "stillpost-client"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -34,11 +34,16 @@ hex = "0.4"
 
 zeroize = "1"
 serialport = { version = "4", optional = true, default-features = false }
+# The platform credential store for device keys (src/keystore.rs):
+# Keychain, Credential Manager, Secret Service, Android Keystore.
+keyring = { version = "4", optional = true }
 
 [features]
 # The RNode LoRa adapter's serial port (lora draft): off by default so
 # builds without a radio need no serial library.
 rnode = ["dep:serialport"]
+# Native secure storage of the device key seeds.
+keystore = ["dep:keyring"]
 
 [dev-dependencies]
 tempfile = "3"

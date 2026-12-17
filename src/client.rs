@@ -85,6 +85,10 @@ pub struct Config {
     pub storage: PathBuf,
     /// Human-readable name for this device.
     pub device_name: String,
+    /// Keep the device key seeds in the platform credential store
+    /// (Keychain, Credential Manager, Secret Service) instead of the
+    /// JSON file; see [`crate::keystore`]. Off by default.
+    pub secure_storage: bool,
 }
 
 impl Config {
@@ -95,7 +99,14 @@ impl Config {
             homes: Vec::new(),
             storage: storage.into(),
             device_name: device_name.into(),
+            secure_storage: false,
         }
+    }
+
+    /// Keeps the device key seeds in the platform credential store.
+    pub fn with_secure_storage(mut self) -> Self {
+        self.secure_storage = true;
+        self
     }
 
     /// Seeds a home for a new account. Repeat for more.
@@ -653,6 +664,9 @@ pub struct Client {
     /// The hash of the envelope `open_envelope` opened last, for the
     /// message stored from it.
     last_opened: Option<String>,
+    /// Whether the device key seeds are already in the platform store, so
+    /// an ordinary save does not touch it again.
+    secrets_stowed: std::sync::atomic::AtomicBool,
     /// 1:1 call bases by peer device key, hex (calls draft, "1:1 calls").
     pub call_bases: BTreeMap<String, String>,
     /// Peer devices whose call offer awaits an answer or a hangup (calls
@@ -820,6 +834,7 @@ impl Client {
             franked_sent: Vec::new(),
             franked_recv: Vec::new(),
             last_opened: None,
+            secrets_stowed: std::sync::atomic::AtomicBool::new(false),
             call_bases: BTreeMap::new(),
             pending_offers: Vec::new(),
             ble_secret: None,
@@ -852,7 +867,14 @@ impl Client {
     pub fn load(config: Config) -> Result<Self> {
         let path = state_path(&config.storage);
         let raw = fs::read_to_string(&path)?;
-        let state: State = serde_json::from_str(&raw)?;
+        let mut state: State = serde_json::from_str(&raw)?;
+        let mut secrets_stowed = false;
+        if config.secure_storage {
+            let store = crate::keystore::platform_store()?;
+            // A file from before native storage keeps its seeds until the
+            // next save stows them.
+            secrets_stowed = crate::keystore::restore(&mut state.identity, store.as_ref())?;
+        }
         let client = Client {
             config,
             identity: state.identity,
@@ -888,6 +910,7 @@ impl Client {
             franked_sent: state.franked_sent,
             franked_recv: state.franked_recv,
             last_opened: None,
+            secrets_stowed: std::sync::atomic::AtomicBool::new(secrets_stowed),
             call_bases: state.call_bases,
             pending_offers: state.pending_offers,
             ble_secret: state.ble_secret,
@@ -984,7 +1007,20 @@ impl Client {
     /// Writes the client state to disk.
     pub fn save(&self) -> Result<()> {
         fs::create_dir_all(&self.config.storage)?;
-        let state = self.state();
+        let mut state = self.state();
+        // With native storage on, the file never holds the device key
+        // seeds: they go to the platform store once per process (they do
+        // not change while it runs).
+        if self.config.secure_storage
+            && !self
+                .secrets_stowed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let store = crate::keystore::platform_store()?;
+            crate::keystore::stow(&mut state.identity, store.as_ref())?;
+            self.secrets_stowed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let raw = serde_json::to_string_pretty(&state)?;
         fs::write(state_path(&self.config.storage), raw)?;
         Ok(())

@@ -15,6 +15,7 @@ pub mod devices;
 pub mod envelopefile;
 pub mod ffi;
 pub mod hygiene;
+pub mod keystore;
 pub mod lora;
 pub mod pairing;
 pub mod qr;
