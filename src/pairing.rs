@@ -45,7 +45,7 @@ use pamp::pairing::{KeyBundle, PairingPayload};
 use rand::RngCore;
 use sha2::{Digest, Sha512};
 
-use crate::client::{Client, Config, Error, Identity, Result, RootAuthority};
+use crate::client::{Client, Config, Error, Identity, PeerDevice, Result, RootAuthority};
 use crate::transport::{HttpTransport, Transport};
 
 fn err(why: impl Into<String>) -> Error {
@@ -291,6 +291,12 @@ pub struct PendingJoin {
     kem_seed: Vec<u8>,
     device_cap: [u8; 32],
     config: Config,
+    /// The PSK session's intro KEM secret, encapsulated to the existing
+    /// device's KEM key (core draft, "Pairing flow" step 7), and that
+    /// device's id, so the session opens once the grant names the
+    /// account.
+    ss_intro: [u8; 64],
+    existing_device: [u8; 16],
 }
 
 impl Client {
@@ -385,7 +391,20 @@ impl Client {
             .ok_or_else(|| {
                 Error::Crypto("pairing: no bundle that matches the code's commitment".into())
             })?;
-        let _ = bundle;
+        // Step 7 begins here: encapsulate to the existing device's KEM
+        // key from the bundle, so both devices can run the key schedule
+        // with the PSK and this intro secret (both account identifiers
+        // are the account's own). The existing device's id is fixed by
+        // its two public keys.
+        let bundle_kem = {
+            let mut b = Vec::with_capacity(bundle.kem_pk.pk_x.len() + bundle.kem_pk.pk_ml.len());
+            b.extend_from_slice(&bundle.kem_pk.pk_x);
+            b.extend_from_slice(&bundle.kem_pk.pk_ml);
+            pamp::crypto::KemPublicKey::from_bytes(&b)?
+        };
+        let bundle_sig = pamp::crypto::DeviceSigPublicKey::from_bytes(&bundle.sig_pk)?;
+        let existing_device = pamp::crypto::device_id(&bundle_sig, &bundle_kem)?;
+        let (ss_intro, ct) = pamp::crypto::kem_encapsulate(&bundle_kem)?;
         let (sig_sk, sig_pk) = pamp::crypto::device_sig_keygen()?;
         let (kem_sk, kem_pk) = pamp::crypto::kem_keygen()?;
         let mut device_cap = [0u8; 32];
@@ -395,6 +414,9 @@ impl Client {
             (Value::Uint(2), Value::Bytes(kem_pk.to_bytes())),
             (Value::Uint(3), Value::Text(config.device_name.clone())),
             (Value::Uint(4), Value::Bytes(cap_hash(&device_cap).to_vec())),
+            // 5: the hybrid KEM ciphertext for the PSK session (ct_x ||
+            // ct_ml); -00 does not encode this field, pinned for -01.
+            (Value::Uint(5), Value::Bytes(ct)),
         ]);
         ch.put(&keys, seal(&subkey(&payload.psk, HELLO), HELLO, &hello)?)?;
         Ok(PendingJoin {
@@ -404,6 +426,8 @@ impl Client {
             kem_seed: kem_sk.to_seed(),
             device_cap,
             config,
+            ss_intro,
+            existing_device,
         })
     }
 
@@ -455,6 +479,7 @@ impl Client {
         let kem_pk = pamp::crypto::KemPublicKey::from_bytes(r.bytes(2)?)?;
         let _name = r.opt_text(3)?.unwrap_or_default().to_string();
         let dev_hash: [u8; 32] = r.fixed(4)?;
+        let psk_ct = r.opt_bytes(5)?.map(<[u8]>::to_vec);
         r.finish()?;
         let device_id = pamp::crypto::device_id(&sig_pk, &kem_pk)?;
         let now = crate::client::now_secs();
@@ -482,6 +507,21 @@ impl Client {
             Some(a) => self.locator_with_homes(a, current.version + 1, current.homes.clone())?,
             None => self.locator_by_device(current.version + 1, current.homes.clone())?,
         };
+        // Step 7 on this side: the PSK session with the new device, from
+        // the intro secret in its hello. The schedule takes the PSK as
+        // `ss_psk`, and both account identifiers are this account's.
+        if let Some(ct) = psk_ct {
+            let sk = self.identity.device_kem_secret()?;
+            if let Ok(ss_intro) = pamp::crypto::kem_decapsulate(&sk, &ct) {
+                let new_dev = PeerDevice::new(self.account_id()?, device_id);
+                self.open_session(&new_dev, &ss_intro, &psk)?;
+            } else {
+                self.log_protocol(
+                    "pairing: the new device's KEM ciphertext does not open with this device's key"
+                        .into(),
+                );
+            }
+        }
         if let Some(transport) = transport {
             self.register_intro_mailbox(transport)?;
             self.publish_locator(transport)?;
@@ -491,6 +531,32 @@ impl Client {
             for home in &record.homes {
                 let ht = HttpTransport::new(home.url.clone());
                 ht.capability_issue(&home.intro_mailbox_token, 2, 0, &dev_hash, &dev)?;
+            }
+        }
+        // The PSK session's reply path, so the new device can answer: its
+        // mailbox registered, its capabilities issued, and the
+        // announcement in the grant (field 7), since the new device has
+        // not announced itself yet and cannot be deposited to.
+        let new_dev = PeerDevice::new(self.account_id()?, device_id);
+        let mut psk_announcement = Vec::new();
+        if let Some(transport) = transport {
+            if self.sessions.contains_key(&new_dev.key()) {
+                self.register_session_mailbox(&new_dev, transport)?;
+                let pairs = self.issue_home_caps(&new_dev, transport)?;
+                let session = self
+                    .sessions
+                    .get(&new_dev.key())
+                    .ok_or_else(|| Error::NotFound("no session".into()))?;
+                let k_root: [u8; 64] = hex::decode(&session.k_root)
+                    .map_err(|e| err(e.to_string()))?
+                    .try_into()
+                    .map_err(|_| err("pairing: root key size"))?;
+                psk_announcement = pamp::EpochAnnouncement {
+                    epoch: 0,
+                    mailbox_key: pamp::mailbox_key_epoch0(&k_root),
+                    homes: pairs,
+                }
+                .encode()?;
             }
         }
         let packs: Vec<Value> = self
@@ -531,6 +597,9 @@ impl Client {
                 ),
             ),
             (Value::Uint(6), Value::Bytes(self.sync_secret()?.to_vec())),
+            // 7: this device's epoch announcement for the PSK session
+            // (-00 does not encode it; pinned for -01).
+            (Value::Uint(7), Value::Bytes(psk_announcement)),
         ]);
         ch.put(&keys, seal(&subkey(&psk, GRANT), GRANT, &grant)?)?;
         self.pending_pair = None;
@@ -611,6 +680,7 @@ impl PendingJoin {
             }
         }
         let sync_secret: [u8; 32] = r.fixed(6)?;
+        let psk_announcement = r.opt_bytes(7)?.map(<[u8]>::to_vec);
         r.finish()?;
 
         let sig_sk = pamp::crypto::DeviceSigSecretKey::from_seed(&self.sig_seed)?;
@@ -647,13 +717,27 @@ impl PendingJoin {
             self.device_cap,
             sync_secret,
         )?;
+        // The PSK session with the existing device (step 7), now that
+        // the account is known: both account identifiers are the
+        // account's own, and the PSK is `ss_psk`.
+        let existing = PeerDevice::new(client.account_id()?, self.existing_device);
+        client.open_session(&existing, &self.ss_intro, &self.psk)?;
+        // The existing device's announcement for the PSK session came in
+        // the grant: its mailbox is where this device replies.
+        if let Some(bytes) = psk_announcement {
+            if let Ok(ann) = pamp::EpochAnnouncement::decode(&bytes) {
+                client.apply_peer_announcement(&existing, &ann);
+            }
+        }
         // This account's other devices get a session with this one, by
         // the same first contact a contact uses (own record, own code),
-        // so sent transcripts can flow between them.
+        // so sent transcripts can flow between them. The existing
+        // device has its session already and is skipped.
         if let Some(home) = client.primary_home().map(str::to_string) {
             let ht = HttpTransport::new(home);
             let own_code = client.contact_code()?;
             client.open_device_sessions(&record, &own_code, None, &ht)?;
+            client.announce_session(&existing, &ht)?;
         }
         // Every contact's devices get a session with this device.
         for (rec, code) in packs {

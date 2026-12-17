@@ -291,6 +291,12 @@ async fn revocation_leases_and_the_sync_blob() {
         let laptop_id = phone.pair_accept(Some(&authority), &t).unwrap();
         let mut laptop = pending.finish().unwrap();
         phone.receive_intro(&t).unwrap();
+        // The laptop announced its PSK mailbox as it finished; the phone
+        // learns it by polling that session, as its poll loop does.
+        let pd = phone.device_capability().unwrap();
+        phone
+            .receive_from(&phone.account_id().unwrap(), &t, &pd)
+            .unwrap();
 
         // Leases: a device cannot renew itself; the phone renews the
         // laptop. Nothing is due for a fresh 30-day lease.
@@ -348,6 +354,10 @@ async fn revocation_leases_and_the_sync_blob() {
         let tablet_id = phone.pair_accept(Some(&authority), &t).unwrap();
         let mut tablet = pending.finish().unwrap();
         phone.receive_intro(&t).unwrap();
+        let pd = phone.device_capability().unwrap();
+        phone
+            .receive_from(&phone.account_id().unwrap(), &t, &pd)
+            .unwrap();
         let td = tablet.device_capability().unwrap();
         tablet
             .receive_from(&phone.account_id().unwrap(), &t, &td)

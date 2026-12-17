@@ -68,6 +68,9 @@ async fn a_paired_device_joins_the_conversation() {
         .unwrap();
         let laptop_id = alice.pair_accept(Some(&alice_auth), &t).unwrap();
         let mut laptop = pending.finish().unwrap();
+        // The laptop announced its PSK mailbox as it finished; the phone
+        // learns it by polling that session, as it polls every one.
+        alice.receive_from(&alice_id, &t, &dev).unwrap();
         assert_eq!(laptop.account_id().unwrap(), alice_id);
         assert_eq!(laptop.identity.device_bytes().unwrap(), laptop_id);
         assert_eq!(
@@ -111,15 +114,20 @@ async fn a_paired_device_joins_the_conversation() {
         laptop
             .send_text(&bob_id, "from the laptop", &t, &c2)
             .unwrap();
+        // The laptop's copy of what it sent reaches the phone, which
+        // polls its session with the laptop.
+        alice.receive_own(&t).unwrap();
+        assert_eq!(
+            alice.synced_sent.drain(..).collect::<Vec<_>>(),
+            vec![(bob_id, "from the laptop".to_string())]
+        );
         let mut got = bob.receive_from(&alice_id, &t, &bdev).unwrap();
         got.sort();
         assert_eq!(got, vec!["from the laptop", "from the phone"]);
 
         // What one device sent shows on the other: the phone's message
-        // reaches the laptop as a transcript over their own session.
-        // First the phone accepts the laptop's own-device session.
-        // (The phone already accepted it at its earlier intro read, so
-        // "from the phone" was copied to the laptop then.)
+        // reaches the laptop as a transcript over their own PSK session
+        // (the phone knew the laptop's mailbox, so it copied it at send).
         alice.receive_intro(&t).unwrap();
         laptop.receive_own(&t).unwrap();
         assert_eq!(

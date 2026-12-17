@@ -1834,7 +1834,7 @@ impl Client {
     /// Issues one deposit capability per configured home, each for
     /// that home's mailbox token, and returns the `(home id,
     /// capability)` pairs an announcement carries.
-    fn issue_home_caps(
+    pub(crate) fn issue_home_caps(
         &mut self,
         peer: &PeerDevice,
         transport: &dyn Transport,
@@ -2713,38 +2713,69 @@ impl Client {
                         .insert(key, (hex_encode(&record.encode()?), code));
                 }
             }
-            self.register_session_mailbox(&sender, transport)?;
-            let pairs = self.issue_home_caps(&sender, transport)?;
-            let session = self
-                .sessions
-                .get(&sender.key())
-                .ok_or_else(|| Error::NotFound("no session".into()))?;
-            let k_root: [u8; 64] = hex_decode(&session.k_root)?
-                .try_into()
-                .map_err(|_| Error::Crypto("root key size".into()))?;
-            let announcement = pamp::EpochAnnouncement {
-                epoch: 0,
-                mailbox_key: pamp::mailbox_key_epoch0(&k_root),
-                homes: pairs,
-            };
-            let sender_cap = self.peer_device_capability(&sender)?;
-            self.save()?;
-            self.send_with_device(
-                &sender,
-                20,
-                &announcement.encode()?,
-                0,
-                transport,
-                &sender_cap,
-            )?;
+            self.announce_session(&sender, transport)?;
             // The new contact gets this account's BLE secret (BLE draft,
             // "Discovery"); this account's own devices hold it already.
             if Some(sender.account) != self.account_id().ok() {
-                let _ = self.send_bearer_secret_to(&sender, transport, &sender_cap);
+                if let Ok(cap) = self.peer_device_capability(&sender) {
+                    let _ = self.send_bearer_secret_to(&sender, transport, &cap);
+                }
             }
         }
         self.save()?;
         Ok(out)
+    }
+
+    /// Stores a peer's epoch announcement: its mailbox key and epoch,
+    /// and the deposit capabilities of its homes.
+    pub(crate) fn apply_peer_announcement(
+        &mut self,
+        peer: &PeerDevice,
+        ann: &pamp::EpochAnnouncement,
+    ) {
+        if let Some(session) = self.sessions.get_mut(&peer.key()) {
+            session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
+            session.peer_epoch = Some(ann.epoch);
+            if let Some((_, cap)) = ann.homes.first() {
+                session.peer_deposit_cap = Some(hex_encode(cap));
+            }
+            session.peer_home_caps = ann
+                .homes
+                .iter()
+                .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
+                .collect();
+        }
+    }
+
+    /// Registers this side's mailbox for the session with `peer` at its
+    /// home, issues the peer a deposit capability, and announces the
+    /// epoch over the session, so replies deposit to this mailbox (relay
+    /// draft, "The first message and the reply path"). Used wherever a
+    /// session starts: a first message, and the PSK session of pairing
+    /// (core draft, "Pairing flow" step 7).
+    pub(crate) fn announce_session(
+        &mut self,
+        peer: &PeerDevice,
+        transport: &dyn Transport,
+    ) -> Result<()> {
+        self.register_session_mailbox(peer, transport)?;
+        let pairs = self.issue_home_caps(peer, transport)?;
+        let session = self
+            .sessions
+            .get(&peer.key())
+            .ok_or_else(|| Error::NotFound("no session".into()))?;
+        let k_root: [u8; 64] = hex_decode(&session.k_root)?
+            .try_into()
+            .map_err(|_| Error::Crypto("root key size".into()))?;
+        let announcement = pamp::EpochAnnouncement {
+            epoch: 0,
+            mailbox_key: pamp::mailbox_key_epoch0(&k_root),
+            homes: pairs,
+        };
+        let sender_cap = self.peer_device_capability(peer)?;
+        self.save()?;
+        self.send_with_device(peer, 20, &announcement.encode()?, 0, transport, &sender_cap)?;
+        Ok(())
     }
 
     /// The deposit capability the peer issued for their mailbox, from
@@ -4130,18 +4161,7 @@ impl Client {
             // message and the reply path"). Store the peer's new epoch;
             // it is not a message.
             if let Ok(ann) = pamp::EpochAnnouncement::decode(&content.payload) {
-                if let Some(session) = self.sessions.get_mut(&peer.key()) {
-                    session.peer_mailbox_key = Some(hex_encode(&ann.mailbox_key));
-                    session.peer_epoch = Some(ann.epoch);
-                    if let Some((_, cap)) = ann.homes.first() {
-                        session.peer_deposit_cap = Some(hex_encode(cap));
-                    }
-                    session.peer_home_caps = ann
-                        .homes
-                        .iter()
-                        .map(|(id, cap)| (hex_encode(id), hex_encode(cap)))
-                        .collect();
-                }
+                self.apply_peer_announcement(peer, &ann);
             }
             return None;
         }
