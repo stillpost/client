@@ -48,7 +48,11 @@ async fn a_canary_is_pinned_then_its_absence_is_refused() {
     let relay = stillpost_relay::Relay::new().with_home_key(&SEED).unwrap();
     let bucket = now_bucket();
     relay
-        .publish_statement(Statement::Canary { bucket })
+        .publish_statement(Statement::Canary {
+            bucket,
+            sequence: 0,
+            previous: [0u8; 32],
+        })
         .unwrap();
     relay
         .publish_statement(Statement::Seizure {
@@ -72,6 +76,8 @@ async fn a_canary_is_pinned_then_its_absence_is_refused() {
     relay
         .publish_statement(Statement::Canary {
             bucket: bucket - pamp::CANARY_DEADLINE_BUCKETS - 5,
+            sequence: 0,
+            previous: [0u8; 32],
         })
         .unwrap();
     let late = HttpTransport::new(start(relay).await);
@@ -90,6 +96,8 @@ async fn a_canary_under_another_key_is_refused() {
     relay
         .publish_statement(Statement::Canary {
             bucket: now_bucket(),
+            sequence: 0,
+            previous: [0u8; 32],
         })
         .unwrap();
     let url = start(relay).await;
@@ -98,4 +106,70 @@ async fn a_canary_under_another_key_is_refused() {
     let other = HttpTransport::new(start(stillpost_relay::Relay::new()).await);
     let err = tokio::task::block_in_place(|| client.check_home(&other)).unwrap_err();
     assert!(err.to_string().contains("not a pinned one"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chained_canary_only_moves_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = now_bucket();
+    // A home keeping a chain: 1 then 2, each committing to the last.
+    let relay = stillpost_relay::Relay::new().with_home_key(&SEED).unwrap();
+    let first = relay
+        .publish_statement(Statement::Canary {
+            bucket,
+            sequence: 1,
+            previous: [0u8; 32],
+        })
+        .unwrap();
+    let mark1 = pamp::SignedStatement::decode(&first)
+        .unwrap()
+        .canary_mark()
+        .unwrap();
+    assert_eq!(mark1.0, 1);
+    relay
+        .publish_statement(Statement::Canary {
+            bucket,
+            sequence: 2,
+            previous: mark1.1,
+        })
+        .unwrap();
+    let url = start(relay).await;
+    let mut client = client_pinned_to(&url, &dir);
+    tokio::task::block_in_place(|| client.check_home(&HttpTransport::new(&url))).unwrap();
+    let mark = client.canary_chain.values().next().unwrap();
+    assert_eq!(mark.0, 2, "the chain mark follows the served canary");
+
+    // A fork: sequence 2 again, but a different statement (its previous
+    // names another history).
+    let relay = stillpost_relay::Relay::new().with_home_key(&SEED).unwrap();
+    relay
+        .publish_statement(Statement::Canary {
+            bucket,
+            sequence: 1,
+            previous: [0u8; 32],
+        })
+        .unwrap();
+    relay
+        .publish_statement(Statement::Canary {
+            bucket,
+            sequence: 2,
+            previous: [0x55; 32],
+        })
+        .unwrap();
+    let forked = HttpTransport::new(start(relay).await);
+    let err = tokio::task::block_in_place(|| client.check_home(&forked)).unwrap_err();
+    assert!(err.to_string().contains("canary fork"), "{err}");
+
+    // A rollback to an unchained canary is refused as well.
+    let relay = stillpost_relay::Relay::new().with_home_key(&SEED).unwrap();
+    relay
+        .publish_statement(Statement::Canary {
+            bucket,
+            sequence: 0,
+            previous: [0u8; 32],
+        })
+        .unwrap();
+    let old = HttpTransport::new(start(relay).await);
+    let err = tokio::task::block_in_place(|| client.check_home(&old)).unwrap_err();
+    assert!(err.to_string().contains("unchained"), "{err}");
 }

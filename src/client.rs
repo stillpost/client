@@ -474,6 +474,8 @@ struct State {
     /// refusal (relay draft, "Canary and seizure disclosure").
     #[serde(default)]
     canaries: BTreeMap<String, u64>,
+    #[serde(default)]
+    canary_chain: BTreeMap<String, (u64, String)>,
     /// Room states by room id hex, each the hex of its CBOR (room
     /// module).
     #[serde(default)]
@@ -616,6 +618,10 @@ pub struct Client {
     pub kt_heads: BTreeMap<String, (u64, String)>,
     /// The newest canary bucket seen at each home, by home key hex.
     pub canaries: BTreeMap<String, u64>,
+    /// The last chained canary seen per home (hex key): its sequence and
+    /// SHA-512/32 of the signed statement, so a fork or rollback is
+    /// caught (relay draft; chained canaries pinned for -01).
+    pub canary_chain: BTreeMap<String, (u64, String)>,
     /// Room states by room id hex (room module).
     pub room_states: BTreeMap<String, String>,
     /// Verified contact packs, by account hex: (record hex, code hex).
@@ -815,6 +821,7 @@ impl Client {
             second_home_key: None,
             kt_heads: BTreeMap::new(),
             canaries: BTreeMap::new(),
+            canary_chain: BTreeMap::new(),
             room_states: BTreeMap::new(),
             contact_packs: BTreeMap::new(),
             peer_signers: BTreeMap::new(),
@@ -891,6 +898,7 @@ impl Client {
             second_home_key: state.second_home_key,
             kt_heads: state.kt_heads,
             canaries: state.canaries,
+            canary_chain: state.canary_chain,
             room_states: state.room_states,
             contact_packs: state.contact_packs,
             peer_signers: state.peer_signers,
@@ -969,6 +977,7 @@ impl Client {
             second_home_key: self.second_home_key.clone(),
             kt_heads: self.kt_heads.clone(),
             canaries: self.canaries.clone(),
+            canary_chain: self.canary_chain.clone(),
             room_states: self.room_states.clone(),
             contact_packs: self.contact_packs.clone(),
             peer_signers: self.peer_signers.clone(),
@@ -1592,8 +1601,24 @@ impl Client {
                 let bucket = signed.statement.bucket();
                 if !signed.canary_is_current(now_bucket, pamp::CANARY_DEADLINE_BUCKETS) {
                     return Err(Error::Crypto(format!(
-                        "home canary late (bucket {bucket}, deadline 48 hours): treat this home as dead or coerced, and migrate"
+                        "home canary late (bucket {bucket}, deadline {} hours): treat this home as dead or coerced, and migrate",
+                        pamp::CANARY_DEADLINE_BUCKETS / 60
                     )));
+                }
+                // The chain, when the home keeps one: forward only, one
+                // step, and never back to an unchained canary.
+                let last = self
+                    .canary_chain
+                    .get(&key_hex)
+                    .and_then(|(seq, h)| Some((*seq, hex_decode(h).ok()?.try_into().ok()?)));
+                signed
+                    .canary_follows(last)
+                    .map_err(|e| Error::Crypto(e.to_string()))?;
+                if let Some((seq, h)) = signed.canary_mark() {
+                    if last.map(|(n, _)| n) != Some(seq) {
+                        self.canary_chain
+                            .insert(key_hex.clone(), (seq, hex_encode(&h)));
+                    }
                 }
                 if let Some(last) = seen {
                     if bucket < last {
