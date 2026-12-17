@@ -53,6 +53,8 @@ rnode = ["dep:serialport"]
 keystore = ["dep:keyring"]
 # The BLE bearer over the operating system's Bluetooth stack.
 ble = ["dep:btleplug", "dep:futures", "dep:uuid"]
+# The GATT server (peripheral role) on macOS.
+ble-peripheral = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-core-bluetooth", "dep:dispatch2"]
 
 [dev-dependencies]
 # A real PNG in the attachment test.
@@ -64,8 +66,9 @@ stillpost-relay = { git = "https://github.com/stillpost/relay" }
 axum = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
-
-
-
-
-
+[target.'cfg(target_os = "macos")'.dependencies]
+# The peripheral role (serving the GATT characteristics) on macOS.
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+objc2-core-bluetooth = { version = "0.3", optional = true }
+dispatch2 = { version = "0.3", optional = true }

@@ -12,6 +12,8 @@ pub mod ble;
 pub mod ble_gatt;
 #[cfg(feature = "ble")]
 pub mod ble_os;
+#[cfg(all(target_os = "macos", feature = "ble-peripheral"))]
+pub mod ble_peripheral;
 pub mod call;
 pub mod client;
 pub mod devices;

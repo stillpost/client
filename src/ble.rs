@@ -40,6 +40,10 @@ use crate::client::{
     AccountId, Client, Error, PeerDevice, Result, hex_decode, hex_encode, now_secs,
 };
 
+/// The fixed 8 bytes before the rotating hint in its advertisement service
+/// UUID (pinned for -01: CoreBluetooth cannot advertise service data).
+pub const HINT_PREFIX: [u8; 8] = *b"PAMPBLE1";
+
 /// The frame (BLE draft, "Frame and MTU"): 182 bytes.
 pub const FRAME: usize = pamp::fragment::BLE_FRAME;
 

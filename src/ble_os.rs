@@ -38,9 +38,7 @@ pub const DEPOSIT: Uuid = Uuid::from_u128(0x1b158310_03e9_47d6_91db_f05e1c19ec06
 pub const FETCH: Uuid = Uuid::from_u128(0x0c51c5b4_91c1_4e1f_93be_a708816a3c2a);
 pub const ACK: Uuid = Uuid::from_u128(0xcec85617_c00f_4b5d_9acb_13413c78cccf);
 
-/// The fixed 8 bytes before the hint in its service UUID (pinned for
-/// -01: the hint cannot ride in service data on macOS).
-pub const HINT_PREFIX: [u8; 8] = *b"PAMPBLE1";
+pub use crate::ble::HINT_PREFIX;
 
 /// The advertisement UUID carrying `hint`.
 pub fn hint_uuid(hint: &[u8; 8]) -> Uuid {
