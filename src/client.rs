@@ -2211,9 +2211,16 @@ impl Client {
             Err(Error::Transport(e)) if !e.starts_with("relay:") => {
                 return Err(Error::Transport(e));
             }
-            Err(e) => report.violations.push(format!(
-                "the log check of this account's record failed: {e}"
-            )),
+            Err(e) => {
+                // No record for this account at that home yet is not a
+                // violation: a fresh account has not published.
+                let text = e.to_string();
+                if !(text.contains("not_found") || text.contains("not found")) {
+                    report.violations.push(format!(
+                        "the log check of this account's record failed: {e}"
+                    ));
+                }
+            }
         }
         Ok(report)
     }
