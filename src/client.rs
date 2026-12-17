@@ -4599,7 +4599,7 @@ impl Client {
         code: &pamp::ContactCode,
         text: &str,
         transport: &dyn Transport,
-    ) -> Result<(Lookup, DepositAck)> {
+    ) -> Result<(Lookup, Option<DepositAck>)> {
         let found = self.lookup(code, transport)?;
         if found.staged.is_some() {
             // Locator draft: "clients that observe a staged record MUST
@@ -4609,7 +4609,14 @@ impl Client {
                 hex_encode(&found.record.account_id[..8])
             ));
         }
-        let ack = self.send_first_message(&found.record, code, text, transport)?;
+        // No device to introduce myself to (every active one already has
+        // a session) is not a failure: the contact is reachable, and
+        // nothing is deposited.
+        let ack = match self.send_first_message(&found.record, code, text, transport) {
+            Ok(ack) => Some(ack),
+            Err(Error::NotFound(e)) if e.contains("no active device") => None,
+            Err(e) => return Err(e),
+        };
         self.learn_peer_signers(&found.record)?;
         // The BLE secret goes to each contact when the contact is added
         // (BLE draft, "Discovery"), sealed over the new session as

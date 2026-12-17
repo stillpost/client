@@ -85,7 +85,7 @@ async fn first_contact_through_the_log() {
         .unwrap();
     assert_eq!(found.record.version, 1);
     assert!(found.staged.is_none());
-    assert_eq!(ack.seq, 1);
+    assert_eq!(ack.expect("a deposit").seq, 1);
     let got = bob.receive_intro(&transport).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].0, alice_id);
