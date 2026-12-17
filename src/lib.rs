@@ -9,6 +9,7 @@ pub use pamp as protocol;
 
 pub mod attachment;
 pub mod ble;
+pub mod ble_gatt;
 #[cfg(feature = "ble")]
 pub mod ble_os;
 pub mod call;
