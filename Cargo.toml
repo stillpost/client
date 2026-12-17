@@ -1,6 +1,6 @@
 [package]
 name = "stillpost-client"
-version = "0.27.0"
+version = "0.28.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -39,6 +39,11 @@ serialport = { version = "4", optional = true, default-features = false }
 # The platform credential store for device keys (src/keystore.rs):
 # Keychain, Credential Manager, Secret Service, Android Keystore.
 keyring = { version = "4", optional = true }
+# BLE through the OS stack (src/ble_os.rs): central on every
+# platform; the GATT server where the platform crate exists.
+btleplug = { version = "0.13", optional = true }
+futures = { version = "0.3", optional = true }
+uuid = { version = "1", optional = true }
 
 [features]
 # The RNode LoRa adapter's serial port (lora draft): off by default so
@@ -46,6 +51,8 @@ keyring = { version = "4", optional = true }
 rnode = ["dep:serialport"]
 # Native secure storage of the device key seeds.
 keystore = ["dep:keyring"]
+# The BLE bearer over the operating system's Bluetooth stack.
+ble = ["dep:btleplug", "dep:futures", "dep:uuid"]
 
 [dev-dependencies]
 # A real PNG in the attachment test.

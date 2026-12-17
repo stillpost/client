@@ -106,6 +106,16 @@ impl Client {
         Ok(secret)
     }
 
+    /// The hint windows (current, previous, next) of a contact's secret,
+    /// for a scanner: `None` when no secret is held for it.
+    pub fn ble_hint_windows(&self, account_hex: &str) -> Option<[[u8; 8]; 3]> {
+        let secret: [u8; 32] = hex_decode(self.peer_ble_secrets.get(account_hex)?)
+            .ok()?
+            .try_into()
+            .ok()?;
+        Some(pamp::fragment::ble_hint_windows(&secret, now_secs()))
+    }
+
     /// This device's advertisement hint for the current window (BLE
     /// draft, "Discovery").
     pub fn ble_hint(&mut self) -> Result<[u8; 8]> {
