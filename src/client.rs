@@ -143,6 +143,19 @@ impl RootAuthority {
         })
     }
 
+    /// The root key seed, for handing this session's authority to a
+    /// restarted process over a pipe (never written anywhere).
+    pub fn to_seed(&self) -> Vec<u8> {
+        self.key.to_seed()
+    }
+
+    /// The authority of a seed handed over by an earlier process.
+    pub fn from_seed(seed: &[u8]) -> Result<Self> {
+        Ok(RootAuthority {
+            key: pamp::crypto::RootSecretKey::from_seed(seed)?,
+        })
+    }
+
     pub fn public(&self) -> RootPublicKey {
         self.key.public()
     }
