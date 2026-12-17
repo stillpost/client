@@ -26,7 +26,12 @@ pub struct SealedAttachment {
 /// Seals `data` under `content_key`.
 pub fn seal(data: &[u8], mime: &str, content_key: [u8; 32]) -> Result<SealedAttachment> {
     let clean = crate::hygiene::strip(mime, data)?;
-    let data = clean.as_slice();
+    seal_raw(&clean, mime, content_key)
+}
+
+/// [`seal`] for bytes already prepared: metadata stripped, maybe
+/// compressed. The caller is responsible for the hygiene step.
+pub fn seal_raw(data: &[u8], mime: &str, content_key: [u8; 32]) -> Result<SealedAttachment> {
     let cipher =
         Aes256Gcm::new_from_slice(&content_key).map_err(|e| Error::Crypto(e.to_string()))?;
     let mut chunks = Vec::new();

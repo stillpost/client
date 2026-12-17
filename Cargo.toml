@@ -1,6 +1,6 @@
 [package]
 name = "stillpost-client"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -33,6 +33,8 @@ hmac = "0.12"
 hex = "0.4"
 
 zeroize = "1"
+# Optional gzip compression of attachments, before sealing.
+flate2 = "1"
 serialport = { version = "4", optional = true, default-features = false }
 # The platform credential store for device keys (src/keystore.rs):
 # Keychain, Credential Manager, Secret Service, Android Keystore.
@@ -46,6 +48,8 @@ rnode = ["dep:serialport"]
 keystore = ["dep:keyring"]
 
 [dev-dependencies]
+# A real PNG in the attachment test.
+image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"
 # The relay is a service, not a published crate; the end-to-end tests
 # fetch it from its repository. cargo publish drops this entry.

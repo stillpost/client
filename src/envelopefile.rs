@@ -186,6 +186,12 @@ impl Client {
     pub fn read_message_file(&mut self, path: &Path) -> Result<Vec<(String, String)>> {
         let file = crate::client::Client::read_envelope_file(path)?;
         self.attribute_file(path, &file)?;
+        // Chunk entries (their token is a wanted chunk hash) go to the
+        // media store first; the rest is routed as messages.
+        let chunks = self.take_chunks(&file);
+        if chunks > 0 {
+            self.log_protocol(format!("envelope file: took {chunks} attachment chunk(s)"));
+        }
         let mut out = Vec::new();
         for entry in &file.entries {
             let envelope = pamp::Envelope {

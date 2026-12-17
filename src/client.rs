@@ -5242,7 +5242,7 @@ pub(crate) fn pad_to_bucket(
     Ok(best)
 }
 
-fn size_class(len: usize) -> u64 {
+pub(crate) fn size_class(len: usize) -> u64 {
     match len {
         0..=256 => 0,
         257..=1024 => 1,

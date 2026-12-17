@@ -17,6 +17,7 @@ pub mod ffi;
 pub mod hygiene;
 pub mod keystore;
 pub mod lora;
+pub mod media;
 pub mod pairing;
 pub mod qr;
 pub mod rnode;
