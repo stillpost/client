@@ -4532,7 +4532,11 @@ impl Client {
         };
         check(&resp.record)?;
         if let Some(staged) = &resp.staged {
-            check(staged)?;
+            // Staged means not appended yet, so it has no inclusion
+            // proof against the head; its own signature is what counts.
+            staged.verify_signature(now_secs()).map_err(|e| {
+                Error::Crypto(format!("the staged locator record does not verify: {e}"))
+            })?;
         }
         if !pamp::check_contact_token(&code.token, &resp.record.account_id, &code.salt) {
             return Err(Error::Crypto(
@@ -4614,7 +4618,7 @@ impl Client {
         // anything not above both.
         let mut latest = resp.record.version;
         if let Some(staged) = &resp.staged {
-            pamp::verify_locator_proof(staged, &resp.head.head, remembered)?;
+            // Not in the tree yet: no inclusion proof, signature only.
             staged.verify_signature(now_secs()).map_err(|e| {
                 Error::Crypto(format!("the staged locator record does not verify: {e}"))
             })?;
