@@ -629,6 +629,9 @@ pub struct Client {
     /// The contact-token salt (hex), kept so `:code` does not change when a
     /// record is rebuilt in a new process.
     pub token_salt: Option<String>,
+    /// The highest locator version seen for this account (never saved:
+    /// it is what this session learned from the home).
+    pub latest_own: Option<u64>,
     /// This account's published locator record, as hex.
     pub my_locator: Option<String>,
     /// The second home's signing key, as hex.
@@ -837,6 +840,7 @@ impl Client {
             device_capability: None,
             intro_secret: None,
             token_salt: None,
+            latest_own: None,
             my_locator: None,
             second_home_key: None,
             kt_heads: BTreeMap::new(),
@@ -915,6 +919,7 @@ impl Client {
             device_capability: state.device_capability,
             intro_secret: state.intro_secret,
             token_salt: state.token_salt,
+            latest_own: None,
             my_locator: state.my_locator,
             second_home_key: state.second_home_key,
             kt_heads: state.kt_heads,
@@ -4604,12 +4609,31 @@ impl Client {
                 "the log returned another account's record".into(),
             ));
         }
+        // A staged record is verified too (it may become current), and
+        // its version counts for the next publish: the home refuses
+        // anything not above both.
+        let mut latest = resp.record.version;
+        if let Some(staged) = &resp.staged {
+            pamp::verify_locator_proof(staged, &resp.head.head, remembered)?;
+            staged.verify_signature(now_secs()).map_err(|e| {
+                Error::Crypto(format!("the staged locator record does not verify: {e}"))
+            })?;
+            latest = latest.max(staged.version);
+        }
         self.kt_heads.insert(
             home,
             (resp.head.head.size, hex_encode(&resp.head.head.root)),
         );
+        self.latest_own = Some(latest);
         self.save()?;
         Ok(Some(resp.record))
+    }
+
+    /// The highest locator version this home has seen for this account,
+    /// from the last [`Self::lookup_account`] (the current record or a
+    /// staged one).
+    pub fn latest_own_version(&self) -> Option<u64> {
+        self.latest_own
     }
 
     /// First contact through the log: [`Self::lookup`], then
