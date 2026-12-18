@@ -469,6 +469,9 @@ struct State {
     /// token and never published (locator draft, "Contact token").
     #[serde(default)]
     intro_secret: Option<String>,
+    /// The contact-token salt, kept so the code is stable across restarts.
+    #[serde(default)]
+    token_salt: Option<String>,
     /// This account's published locator record, as hex, so the intro
     /// mailbox token can be read back for fetching.
     #[serde(default)]
@@ -623,6 +626,9 @@ pub struct Client {
     pub device_capability: Option<String>,
     /// The intro secret of the live contact code, as hex.
     pub intro_secret: Option<String>,
+    /// The contact-token salt (hex), kept so `:code` does not change when a
+    /// record is rebuilt in a new process.
+    pub token_salt: Option<String>,
     /// This account's published locator record, as hex.
     pub my_locator: Option<String>,
     /// The second home's signing key, as hex.
@@ -830,6 +836,7 @@ impl Client {
             pinned_home_key: None,
             device_capability: None,
             intro_secret: None,
+            token_salt: None,
             my_locator: None,
             second_home_key: None,
             kt_heads: BTreeMap::new(),
@@ -907,6 +914,7 @@ impl Client {
             pinned_home_key: state.pinned_home_key,
             device_capability: state.device_capability,
             intro_secret: state.intro_secret,
+            token_salt: state.token_salt,
             my_locator: state.my_locator,
             second_home_key: state.second_home_key,
             kt_heads: state.kt_heads,
@@ -986,6 +994,7 @@ impl Client {
             pinned_home_key: self.pinned_home_key.clone(),
             device_capability: self.device_capability.clone(),
             intro_secret: self.intro_secret.clone(),
+            token_salt: self.token_salt.clone(),
             my_locator: self.my_locator.clone(),
             second_home_key: self.second_home_key.clone(),
             kt_heads: self.kt_heads.clone(),
@@ -4829,16 +4838,29 @@ impl Client {
         let kem_pk = self.identity.device_kem_public()?;
         let mut token_salt = [0u8; 16];
         let mut intro_secret = [0u8; 16];
+        // The salt is the record's, else the one this store kept, else
+        // fresh: so the contact code stays the same across restarts and
+        // republishes (rotating it is a separate, deliberate act).
+        let kept = current.as_ref().map(|c| c.token_salt).or_else(|| {
+            self.token_salt
+                .as_deref()
+                .and_then(|h| hex_decode(h).ok())
+                .and_then(|b| <[u8; 16]>::try_from(b).ok())
+        });
         match (&current, self.intro_secret.as_deref()) {
             (Some(c), Some(sec)) if hex_decode(sec)?.len() == 16 => {
                 token_salt = c.token_salt;
                 intro_secret.copy_from_slice(&hex_decode(sec)?);
             }
             _ => {
-                rand::rngs::OsRng.fill_bytes(&mut token_salt);
+                match kept {
+                    Some(salt) => token_salt = salt,
+                    None => rand::rngs::OsRng.fill_bytes(&mut token_salt),
+                }
                 rand::rngs::OsRng.fill_bytes(&mut intro_secret);
             }
         }
+        self.token_salt = Some(hex_encode(&token_salt));
         let my_intro = pamp::HybridKemPk {
             pk_x: kem_pk.x,
             pk_ml: kem_pk.ml.clone(),
@@ -4847,8 +4869,6 @@ impl Client {
             .as_ref()
             .map(|c| c.intro_key.intro_kem_pk.clone())
             .unwrap_or(my_intro.clone());
-        // The spool is published by the device that holds the intro
-        // key; another device keeps the published one as it is.
         let one_time = if intro_kem_pk == my_intro {
             self.refresh_spool()?
         } else {
@@ -4857,8 +4877,6 @@ impl Client {
                 .map(|c| c.intro_key.one_time.clone())
                 .unwrap_or_default()
         };
-        // The contact token is derived from the account identifier and
-        // the salt, never random (locator draft, "What it is").
         let account_id = self.identity.account_bytes()?;
         let contact_token = pamp::contact_token(&account_id, &token_salt);
         let me = self.identity.device_bytes()?;
